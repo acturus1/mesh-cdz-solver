@@ -61,7 +61,16 @@ OAUTH_URL = (
     "&state={state}"
 )
 CALLBACK_URL = f"{UCHEBNIK_BASE}/acl/api/session/v2/callback"
-ANSWER_URL = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/task/answer"
+REST_SECURE = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure"
+ANSWER_URL = f"{REST_SECURE}/challenge/task/answer"
+ASSIGNMENTS_MY_URL = f"{REST_SECURE}/challenge/{{challenge_id}}/assignments/my"
+CONTEXT_RESULT_URL = (
+    f"{REST_SECURE}/challenge/assignment/context/{{context_id}}/result"
+)
+ATTEMPT_RESULT_URL = (
+    f"{REST_SECURE}/challenge/{{challenge_id}}/attempt/{{attempt_id}}/result"
+)
+ANSWER_BANK_PATH = ROOT / "answers" / "task_answers.json"
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) "
@@ -630,6 +639,204 @@ def complete_attempt(
         return resp.json()
     except ValueError:
         return {}
+
+
+# ---------------------------------------------------------------------------
+# Автоматический подбор ответов по уже выполненным попыткам
+# ---------------------------------------------------------------------------
+
+
+def api_get_json(
+    session: requests.Session,
+    auth: UchebnikSession,
+    url: str,
+    what: str,
+    *,
+    allow_forbidden: bool = False,
+) -> dict[str, Any] | None:
+    resp = session.get(url, headers=test_headers(auth), timeout=30)
+    if allow_forbidden and resp.status_code == 403:
+        return None
+    check_response(resp, what)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise CdzError(f"{what}: сервер вернул не JSON.") from exc
+    return data if isinstance(data, dict) else None
+
+
+def fetch_my_assignment(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+) -> dict[str, Any] | None:
+    data = api_get_json(
+        session,
+        auth,
+        ASSIGNMENTS_MY_URL.format(challenge_id=challenge_id),
+        "Не удалось получить назначение ЦДЗ",
+        allow_forbidden=True,
+    )
+    if not data:
+        return None
+    assignment = data.get("assignment")
+    return assignment if isinstance(assignment, dict) else None
+
+
+def fetch_my_attempts(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+) -> tuple[list[dict[str, Any]], int | None]:
+    assignment = fetch_my_assignment(session, auth, challenge_id)
+    if not assignment:
+        return [], None
+    context_id = assignment.get("assignment_context_id")
+    if not context_id:
+        return [], None
+
+    data = api_get_json(
+        session,
+        auth,
+        CONTEXT_RESULT_URL.format(context_id=context_id),
+        "Не удалось получить историю попыток ЦДЗ",
+    )
+    if not data:
+        return [], int(context_id)
+
+    for user_result in data.get("user_results") or []:
+        if str(user_result.get("assignment_context_id")) != str(context_id):
+            continue
+        attempts = user_result.get("attempts") or []
+        return [a for a in attempts if isinstance(a, dict)], int(context_id)
+    return [], int(context_id)
+
+
+def fetch_attempt_result(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+    attempt_id: Any,
+) -> dict[str, Any] | None:
+    return api_get_json(
+        session,
+        auth,
+        ATTEMPT_RESULT_URL.format(
+            challenge_id=challenge_id,
+            attempt_id=attempt_id,
+        ),
+        "Не удалось получить результаты попытки",
+        allow_forbidden=True,
+    )
+
+
+def extract_correct_answers(
+    result: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Вернуть ответы только по заданиям, которые были зачтены верно."""
+    answers: dict[str, dict[str, Any]] = {}
+    for group in result.get("results") or []:
+        for task in group.get("challenge_tasks") or []:
+            task_id = task.get("id")
+            user_answer = task.get("user_answer")
+            if not task_id or not isinstance(user_answer, dict):
+                continue
+
+            feedback = task.get("answer_feedback") or {}
+            score = task.get("score") or 0
+            max_score = task.get("max_score") or 0
+            is_correct = feedback.get("correctness") == "CORRECT"
+            if not is_correct and max_score and score >= max_score:
+                is_correct = True
+            if not is_correct:
+                continue
+
+            payload = dict(user_answer)
+            payload.setdefault(
+                "@answer_type",
+                (task.get("answer") or {}).get("type"),
+            )
+            if not payload.get("@answer_type"):
+                continue
+            answers[str(task_id)] = payload
+    return answers
+
+
+def select_source_attempt(
+    attempts: list[dict[str, Any]],
+    source_attempt_id: int | None = None,
+) -> dict[str, Any] | None:
+    completed = [a for a in attempts if a.get("complete_attempt")]
+    if source_attempt_id is not None:
+        for attempt in completed:
+            if str(attempt.get("attempt_id")) == str(source_attempt_id):
+                return attempt
+        return None
+    if not completed:
+        return None
+
+    def score_key(attempt: dict[str, Any]) -> tuple[float, int, str]:
+        got = int(attempt.get("got_score") or 0)
+        maximum = int(attempt.get("max_score") or 0)
+        ratio = got / maximum if maximum else 0.0
+        return (ratio, got, str(attempt.get("complete_attempt") or ""))
+
+    return max(completed, key=score_key)
+
+
+def load_answer_bank(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CdzError(f"Не удалось прочитать банк ответов {path}: {exc}") from exc
+
+    if isinstance(raw, dict) and isinstance(raw.get("answers"), dict):
+        raw = raw["answers"]
+    if not isinstance(raw, dict):
+        raise CdzError(f"Банк ответов {path} должен быть JSON-объектом.")
+
+    bank: dict[str, dict[str, Any]] = {}
+    for task_id, value in raw.items():
+        if isinstance(value, dict) and isinstance(value.get("answer"), dict):
+            value = value["answer"]
+        if isinstance(value, dict):
+            bank[str(task_id)] = value
+    return bank
+
+
+def save_answer_bank(
+    path: Path, answers: dict[str, dict[str, Any]]
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "_meta": {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        },
+        "answers": answers,
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def print_result_summary(result: dict[str, Any] | None) -> None:
+    if not result:
+        return
+    info = result.get("attempt_info") or {}
+    if not info:
+        return
+    got = info.get("got_score")
+    maximum = info.get("max_score")
+    correct = info.get("amount_correct_answer")
+    wrong = info.get("amount_wrong_answer")
+    missed = info.get("amount_missed_answer")
+    print(
+        f"Результат: {got}/{maximum} баллов; "
+        f"верно {correct}, ошибок {wrong}, пропущено {missed}."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1242,7 +1449,9 @@ def submit_answer(
 ) -> bool:
     body = {
         "challenge_task_id": int(task_id),
-        "challenge_attempt_id": int(attempt_id),
+        "challenge_attempt_id": (
+            int(attempt_id) if attempt_id is not None else None
+        ),
         "answer": payload,
     }
 
@@ -1433,6 +1642,180 @@ def run_attempt(
             print(json.dumps(result, ensure_ascii=False, indent=2)[:2000])
 
 
+def run_auto(
+    session: requests.Session,
+    auth: UchebnikSession,
+    *,
+    challenge_id: str,
+    attempt: dict[str, Any] | None,
+    item: CdzItem | None,
+    player: dict[str, Any] | None,
+    save_path: Path | None,
+    already_answered: dict[str, Any] | None = None,
+    source_attempt_id: int | None = None,
+    answers_file: str | None = None,
+    dry_run: bool = False,
+    complete_mode: str = "yes",
+    save_answers: bool = True,
+) -> None:
+    already_answered = dict(already_answered or {})
+
+    attempts, _context_id = fetch_my_attempts(session, auth, challenge_id)
+    source = select_source_attempt(attempts, source_attempt_id)
+    if source_attempt_id is not None and source is None:
+        raise CdzError(
+            f"Среди завершённых попыток нет попытки {source_attempt_id}."
+        )
+
+    source_result: dict[str, Any] | None = None
+    source_answers: dict[str, dict[str, Any]] = {}
+    if source:
+        source_result = fetch_attempt_result(
+            session,
+            auth,
+            challenge_id,
+            source.get("attempt_id"),
+        )
+        if source_result:
+            source_answers = extract_correct_answers(source_result)
+            print(
+                "Источник ответов: попытка "
+                f"{source.get('attempt_id')} "
+                f"({source.get('got_score')}/{source.get('max_score')}), "
+                f"верных ответов: {len(source_answers)}."
+            )
+        else:
+            print(
+                "⚠ Результаты попытки-источника пока недоступны. "
+                "Буду использовать только банк ответов."
+            )
+
+    known = load_answer_bank(ANSWER_BANK_PATH)
+    known.update(source_answers)
+
+    if answers_file:
+        explicit = load_answer_bank(Path(answers_file).expanduser())
+        known.update(explicit)
+        print(f"Дополнительный файл ответов: {answers_file} "
+              f"({len(explicit)} шт.).")
+
+    if attempt is None:
+        if dry_run:
+            if not source_result:
+                raise CdzError(
+                    "Для dry-run без сохранённой попытки нужна завершённая "
+                    "попытка-источник с доступными результатами."
+                )
+            attempt = {
+                "challenge_test_groups": source_result.get("results") or []
+            }
+        else:
+            if not item or not player:
+                raise CdzError("Не удалось подготовить запуск новой попытки.")
+            print("\nНачинаю новую попытку...")
+            attempt = start_attempt(session, auth, challenge_id, player)
+            save_path = save_attempt(item, challenge_id, attempt)
+            print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
+
+    tasks = all_tasks(attempt)
+    if not tasks:
+        raise CdzError("В попытке нет заданий.")
+
+    task_ids = [str(task.get("id")) for _group, task in tasks]
+    known_count = sum(1 for task_id in task_ids if task_id in known)
+    print(
+        f"\nЗаданий: {len(tasks)}; известных ответов: {known_count}. "
+        "Неизвестные задания будут пропущены."
+    )
+    if not known_count:
+        raise CdzError(
+            "Не найдено ни одного правильного ответа. "
+            "Укажи --source-attempt или файл --answers."
+        )
+
+    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
+    submitted = 0
+    skipped = 0
+    failed = 0
+    learned: dict[str, dict[str, Any]] = {}
+
+    for number, (_group, task) in enumerate(tasks, start=1):
+        task_id = str(task.get("id"))
+        print_task(task, number, len(tasks))
+
+        if task_id in already_answered:
+            print("\n→ Ответ уже был отправлен ранее — пропускаю.")
+            skipped += 1
+            continue
+
+        payload = known.get(task_id)
+        if not payload:
+            print("\n✗ Правильный ответ для этого задания неизвестен — пропускаю.")
+            skipped += 1
+            continue
+
+        print("\nОтвет: " + json.dumps(payload, ensure_ascii=False))
+        if submit_answer(
+            session,
+            auth,
+            task.get("id"),
+            attempt_id,
+            payload,
+            dry_run=dry_run,
+        ):
+            submitted += 1
+            if not dry_run:
+                already_answered[task_id] = payload
+                learned[task_id] = payload
+                update_saved_answers(save_path, task.get("id"), payload)
+        else:
+            failed += 1
+
+    print("\n" + "=" * 80)
+    if dry_run:
+        print(
+            f"Итог (dry-run): готово к отправке {submitted}, "
+            f"пропущено {skipped}, с ошибкой {failed}."
+        )
+        print("Режим dry-run: попытка не создавалась и ничего не отправлено.")
+        return
+
+    print(
+        f"Итог: отправлено {submitted}, пропущено {skipped}, "
+        f"с ошибкой {failed}."
+    )
+
+    if save_answers and learned:
+        merged = load_answer_bank(ANSWER_BANK_PATH)
+        merged.update(learned)
+        save_answer_bank(ANSWER_BANK_PATH, merged)
+        print(f"Банк ответов обновлён: {ANSWER_BANK_PATH.relative_to(ROOT)}")
+
+    if submitted == 0:
+        print("Не отправлено ни одного ответа — завершать попытку не буду.")
+        return
+
+    should_complete = complete_mode == "yes"
+    if complete_mode == "ask":
+        should_complete = ask_complete()
+    if not should_complete:
+        print("Попытка не завершена. Ответы уже сохранены в ЦДЗ.")
+        return
+
+    print("\nЗавершаю попытку...")
+    result = complete_attempt(session, auth, challenge_id)
+    if result is None:
+        return
+    print("✓ Попытка завершена.")
+    if result:
+        print(json.dumps(result, ensure_ascii=False, indent=2)[:2000])
+
+    final_result = fetch_attempt_result(
+        session, auth, challenge_id, attempt_id
+    )
+    print_result_summary(final_result)
+
+
 # ---------------------------------------------------------------------------
 # Команды CLI
 # ---------------------------------------------------------------------------
@@ -1602,9 +1985,98 @@ def cmd_solve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_auto(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    session = make_session(cfg.token)
+
+    item: CdzItem | None = None
+    challenge_id = ""
+    save_path: Path | None = None
+    meta: dict[str, Any] = {}
+    attempt: dict[str, Any] | None = None
+    player: dict[str, Any] | None = None
+    auth: UchebnikSession | None = None
+    already_answered: dict[str, Any] = {}
+
+    if args.attempt_file:
+        save_path = resolve_attempt_path(args.attempt_file)
+        meta, attempt = load_attempt_file(save_path)
+        challenge_id = str(meta.get("challenge_id") or args.challenge_id or "")
+        already_answered = (
+            {} if args.reanswer else dict(meta.get("answers") or {})
+        )
+        if not challenge_id:
+            raise CdzError(
+                "В файле попытки нет challenge_id. Укажи --challenge-id."
+            )
+        print(
+            "Продолжаю сохранённую попытку: "
+            f"{attempt.get('challenge_attempt_id')}"
+        )
+    else:
+        date_from, date_to = resolve_period(args)
+        print(
+            f"Ищу ЦДЗ с {date_from.isoformat()} по {date_to.isoformat()}..."
+        )
+        items = collect_cdz(
+            session, cfg, date_from, date_to, workers=args.workers
+        )
+        print_cdz_list(items)
+
+        if args.homework_id and args.material_id:
+            item = find_item_by_ids(items, args.homework_id, args.material_id)
+        elif args.index:
+            item = choose_item(items, args.index)
+        else:
+            item = choose_item(items)
+
+        print("\nВыбрано:")
+        print(f"  Предмет: {item.subject}")
+        print(f"  ЦДЗ:     {item.title}")
+        print(f"  Дата:    {item.event_date}")
+        if item.description:
+            print(f"  ДЗ:      {item.description}")
+
+        print("\nГотовлю запуск ЦДЗ...")
+        player = resolve_player_url(session, cfg, item)
+        challenge_id = str(player["challenge_id"])
+        print(f"ЦДЗ id: {challenge_id}")
+
+        auth = authenticate_uchebnik(session, cfg)
+        info = get_challenge_info(session, auth, challenge_id)
+        if info:
+            print(
+                f"Заданий: {info.get('task_total_count', '?')}; "
+                f"попыток уже: {info.get('number_of_attempt', '?')}; "
+                f"последняя попытка: {info.get('last_attempt_id') or '—'}"
+            )
+
+    if auth is None:
+        auth = authenticate_uchebnik(session, cfg)
+
+    run_auto(
+        session,
+        auth,
+        challenge_id=challenge_id,
+        attempt=attempt,
+        item=item,
+        player=player,
+        save_path=save_path,
+        already_answered=already_answered,
+        source_attempt_id=args.source_attempt,
+        answers_file=args.answers,
+        dry_run=args.dry_run,
+        complete_mode=args.complete,
+        save_answers=not args.no_save_answers,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Просмотр и ручное прохождение ЦДЗ МЭШ.",
+        description=(
+            "Просмотр, ручное и автоматическое прохождение ЦДЗ МЭШ."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Примеры:\n"
@@ -1612,6 +2084,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cdz.py solve\n"
             "  python cdz.py solve --index 3\n"
             "  python cdz.py solve --attempt-file attempts/attempt_....json\n"
+            "  python cdz.py auto --date 2026-11-19 --index 1\n"
+            "  python cdz.py auto --index 1 --source-attempt 423744210\n"
+            "  python cdz.py auto --index 1 --dry-run\n"
             "  python cdz.py show attempts/attempt_....json\n"
         ),
     )
@@ -1691,6 +2166,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="завершать ли попытку после ответов (по умолчанию спросить)",
     )
     solve_parser.set_defaults(func=cmd_solve)
+
+    auto_parser = subparsers.add_parser(
+        "auto",
+        aliases=["autosolve"],
+        help="пройти ЦДЗ автоматически по известным правильным ответам",
+    )
+    add_period_args(auto_parser)
+    auto_parser.add_argument(
+        "--index",
+        type=int,
+        help="номер ЦДЗ из списка list",
+    )
+    auto_parser.add_argument(
+        "--homework-id",
+        type=int,
+        help="homework_entry_id выбранного ЦДЗ",
+    )
+    auto_parser.add_argument(
+        "--material-id",
+        help="uuid материала выбранного ЦДЗ",
+    )
+    auto_parser.add_argument(
+        "--attempt-file",
+        help="продолжить сохранённую попытку вместо запуска новой",
+    )
+    auto_parser.add_argument(
+        "--challenge-id",
+        help="id ЦДЗ (нужен только для --attempt-file без challenge_id в файле)",
+    )
+    auto_parser.add_argument(
+        "--source-attempt",
+        type=int,
+        help="id завершённой попытки, из которой брать правильные ответы",
+    )
+    auto_parser.add_argument(
+        "--answers",
+        help="дополнительный JSON-файл с ответами по task_id",
+    )
+    auto_parser.add_argument(
+        "--reanswer",
+        action="store_true",
+        help="не пропускать задания, ответы на которые уже были отправлены",
+    )
+    auto_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="подобрать ответы и показать их, но ничего не отправлять",
+    )
+    auto_parser.add_argument(
+        "--complete",
+        choices=("ask", "yes", "no"),
+        default="yes",
+        help="завершать ли попытку после ответов (по умолчанию да)",
+    )
+    auto_parser.add_argument(
+        "--no-save-answers",
+        dest="no_save_answers",
+        action="store_true",
+        help="не пополнять банк ответов answers/task_answers.json",
+    )
+    auto_parser.set_defaults(func=cmd_auto)
 
     show_parser = subparsers.add_parser(
         "show", help="показать задания из сохранённой попытки"
