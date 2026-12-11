@@ -8,7 +8,7 @@
   * показывает задания, варианты ответа и картинки;
   * даёт ввести ответ вручную и сразу отправляет его в ЦДЗ;
   * автоматически проходит ЦДЗ по своим завершённым попыткам и банку ответов;
-  * решает новые задания через LLM (Gemini, Groq, OpenRouter и др.);
+  * решает новые задания через LLM (Cloudflare Workers AI и др.);
   * по желанию завершает попытку.
 
 Примеры:
@@ -22,12 +22,15 @@
   python cdz.py auto --date 2026-11-19 --index 1 --solver llm
 
 Данные для авторизации берутся из .env:
-  MESH_TOKEN   — токен дневника school.mos.ru (Bearer ...)
-  PROFILE_ID   — id профиля ученика (число)
-  PERSON_ID    — guid ученика (необязательно, можно достать из токена)
-  LLM_API_KEY  — ключ OpenAI-совместимого LLM API (необязательно)
-  LLM_BASE_URL — endpoint LLM (по умолчанию Gemini)
-  LLM_MODEL    — модель LLM (по умолчанию gemini-2.5-flash)
+  MESH_TOKEN      — токен дневника school.mos.ru (Bearer ...)
+  PROFILE_ID      — id профиля ученика (число)
+  PERSON_ID       — guid ученика (необязательно, можно достать из токена)
+  LLM_API_KEY     — API-токен LLM (необязательно)
+  LLM_ACCOUNT_ID  — id аккаунта Cloudflare Workers AI (необязательно)
+  LLM_BASE_URL    — OpenAI-совместимый endpoint LLM
+  LLM_MODEL       — модель LLM (по умолчанию Qwen3.8 27B в Cloudflare)
+  LLM_MAX_TOKENS  — лимит токенов ответа (для reasoning-моделей 6000+)
+  LLM_IMAGES      — 0, чтобы не отправлять изображения (для текстовых моделей)
 """
 
 from __future__ import annotations
@@ -78,6 +81,8 @@ ATTEMPT_RESULT_URL = (
     f"{REST_SECURE}/challenge/{{challenge_id}}/attempt/{{attempt_id}}/result"
 )
 ANSWER_BANK_PATH = ROOT / "answers" / "task_answers.json"
+WRONG_ANSWERS_PATH = ROOT / "answers" / "wrong_answers.json"
+LIBRARY_SEARCH_URL = f"{UCHEBNIK_BASE}/search/api/v2/materials"
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) "
@@ -143,6 +148,10 @@ class CdzError(Exception):
     pass
 
 
+class LlmQuotaExceeded(CdzError):
+    pass
+
+
 @dataclass
 class CdzItem:
     index: int
@@ -192,8 +201,13 @@ class Config:
     person_id: str
 
 
-DEFAULT_LLM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_LLM_MODEL = "gemini-2.5-flash"
+CLOUDFLARE_LLM_BASE_URL = (
+    "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+)
+CLOUDFLARE_LLM_MODEL = "@cf/qwen/qwen3.8-27b"
+
+DEFAULT_LLM_BASE_URL = CLOUDFLARE_LLM_BASE_URL
+DEFAULT_LLM_MODEL = CLOUDFLARE_LLM_MODEL
 
 
 @dataclass
@@ -202,6 +216,9 @@ class LlmConfig:
     base_url: str
     model: str
     timeout: int = 120
+    max_tokens: int = 6000
+    send_images: bool = True
+    reasoning_effort: str | None = None
 
 
 def load_config() -> Config:
@@ -240,32 +257,72 @@ def load_llm_config(
     *,
     model: str | None = None,
     base_url: str | None = None,
+    send_images: bool | None = None,
 ) -> LlmConfig | None:
-    """Загрузить настройки OpenAI-совместимого LLM API (Gemini, Groq, ...)."""
+    """Загрузить настройки OpenAI-совместимого LLM API.
+
+    По умолчанию используется Cloudflare Workers AI (LLM_ACCOUNT_ID +
+    LLM_API_KEY). Любой другой OpenAI-совместимый endpoint подключается
+    через LLM_BASE_URL.
+    """
     api_key = (
         get_env("LLM_API_KEY")
+        or get_env("CLOUDFLARE_API_TOKEN")
         or get_env("GEMINI_API_KEY")
         or get_env("GOOGLE_API_KEY")
     )
     if not api_key:
         return None
 
-    resolved_base = (
-        base_url
-        or get_env("LLM_BASE_URL")
-        or DEFAULT_LLM_BASE_URL
-    ).rstrip("/")
-    resolved_model = model or get_env("LLM_MODEL") or DEFAULT_LLM_MODEL
+    account_id = (
+        get_env("LLM_ACCOUNT_ID") or get_env("CLOUDFLARE_ACCOUNT_ID")
+    )
+    resolved_base = base_url or get_env("LLM_BASE_URL")
+    if not resolved_base and account_id:
+        resolved_base = CLOUDFLARE_LLM_BASE_URL.format(
+            account_id=account_id
+        )
+    resolved_base = resolved_base or DEFAULT_LLM_BASE_URL
+    if "{account_id}" in resolved_base:
+        if not account_id:
+            raise CdzError(
+                "В LLM_BASE_URL указан {account_id}, но LLM_ACCOUNT_ID "
+                "не заполнен. Добавь id аккаунта Cloudflare в .env."
+            )
+        resolved_base = resolved_base.replace("{account_id}", account_id)
+    resolved_base = resolved_base.rstrip("/")
+
+    resolved_model = model or get_env("LLM_MODEL")
+    if not resolved_model:
+        if "api.cloudflare.com" in resolved_base:
+            resolved_model = CLOUDFLARE_LLM_MODEL
+        else:
+            resolved_model = DEFAULT_LLM_MODEL
+
     timeout_raw = get_env("LLM_TIMEOUT", "120")
     try:
         timeout = max(10, int(timeout_raw))
     except (TypeError, ValueError):
         timeout = 120
+
+    max_tokens_raw = get_env("LLM_MAX_TOKENS", "6000")
+    try:
+        max_tokens = max(256, int(max_tokens_raw))
+    except (TypeError, ValueError):
+        max_tokens = 6000
+
+    if send_images is None:
+        images_raw = (get_env("LLM_IMAGES", "1") or "1").lower()
+        send_images = images_raw not in ("0", "false", "no", "off")
+
     return LlmConfig(
         api_key=api_key,
         base_url=resolved_base,
         model=resolved_model,
         timeout=timeout,
+        max_tokens=max_tokens,
+        send_images=send_images,
+        reasoning_effort=get_env("LLM_REASONING_EFFORT"),
     )
 
 
@@ -782,6 +839,17 @@ def fetch_attempt_result(
     )
 
 
+def _is_task_correct(task: dict[str, Any]) -> bool:
+    feedback = task.get("answer_feedback") or {}
+    score = task.get("score") or 0
+    max_score = task.get("max_score") or 0
+    if feedback.get("correctness") == "CORRECT":
+        return True
+    if not feedback.get("correctness") and max_score and score >= max_score:
+        return True
+    return False
+
+
 def extract_correct_answers(
     result: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
@@ -794,13 +862,7 @@ def extract_correct_answers(
             if not task_id or not isinstance(user_answer, dict):
                 continue
 
-            feedback = task.get("answer_feedback") or {}
-            score = task.get("score") or 0
-            max_score = task.get("max_score") or 0
-            is_correct = feedback.get("correctness") == "CORRECT"
-            if not is_correct and max_score and score >= max_score:
-                is_correct = True
-            if not is_correct:
+            if not _is_task_correct(task):
                 continue
 
             payload = dict(user_answer)
@@ -812,6 +874,37 @@ def extract_correct_answers(
                 continue
             answers[str(task_id)] = payload
     return answers
+
+
+def extract_wrong_answers(
+    result: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Вернуть ответы, которые сервер проверил и признал неверными."""
+    wrong: dict[str, dict[str, Any]] = {}
+    for group in result.get("results") or []:
+        for task in group.get("challenge_tasks") or []:
+            task_id = task.get("id")
+            user_answer = task.get("user_answer")
+            if not task_id or not isinstance(user_answer, dict) or not user_answer:
+                continue
+            if _is_task_correct(task):
+                continue
+
+            payload = dict(user_answer)
+            payload.setdefault(
+                "@answer_type",
+                (task.get("answer") or {}).get("type"),
+            )
+            if not payload.get("@answer_type"):
+                continue
+            feedback = task.get("answer_feedback") or {}
+            wrong[str(task_id)] = {
+                "answer": payload,
+                "score": task.get("score"),
+                "max_score": task.get("max_score"),
+                "feedback": feedback.get("correctness"),
+            }
+    return wrong
 
 
 def select_source_attempt(
@@ -872,6 +965,110 @@ def save_answer_bank(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _answer_key(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def load_wrong_answers(
+    path: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Загрузить историю неверных ответов по task_id."""
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CdzError(
+            f"Не удалось прочитать историю ошибок {path}: {exc}"
+        ) from exc
+
+    if isinstance(raw, dict) and isinstance(raw.get("wrong"), dict):
+        raw = raw["wrong"]
+    if not isinstance(raw, dict):
+        return {}
+
+    wrong: dict[str, list[dict[str, Any]]] = {}
+    for task_id, value in raw.items():
+        records = value if isinstance(value, list) else [value]
+        cleaned: list[dict[str, Any]] = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            answer = record.get("answer")
+            if not isinstance(answer, dict):
+                answer = record
+            if not answer:
+                continue
+            cleaned.append({"answer": answer})
+        if cleaned:
+            wrong[str(task_id)] = cleaned
+    return wrong
+
+
+def save_wrong_answers(
+    path: Path, wrong: dict[str, list[dict[str, Any]]]
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "_meta": {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        },
+        "wrong": wrong,
+    }
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def merge_wrong_answer(
+    wrong: dict[str, list[dict[str, Any]]],
+    task_id: str,
+    record: dict[str, Any],
+    *,
+    limit: int = 5,
+) -> None:
+    """Добавить неверный ответ, убрав дубликаты и старые записи."""
+    answer = record.get("answer")
+    if not isinstance(answer, dict) or not answer:
+        return
+    key = _answer_key(answer)
+    records = wrong.setdefault(str(task_id), [])
+    records[:] = [
+        existing
+        for existing in records
+        if _answer_key(existing.get("answer") or {}) != key
+    ]
+    records.append(
+        {
+            "answer": answer,
+            "score": record.get("score"),
+            "max_score": record.get("max_score"),
+            "feedback": record.get("feedback"),
+        }
+    )
+    del records[:-limit]
+
+
+def forget_wrong_answer(
+    wrong: dict[str, list[dict[str, Any]]],
+    task_id: str,
+    correct_payload: dict[str, Any],
+) -> None:
+    """Убрать запись, если этот же ответ сервер теперь подтвердил."""
+    key = _answer_key(correct_payload)
+    records = wrong.get(str(task_id))
+    if not records:
+        return
+    records[:] = [
+        record
+        for record in records
+        if _answer_key(record.get("answer") or {}) != key
+    ]
+    if not records:
+        wrong.pop(str(task_id), None)
 
 
 def print_result_summary(result: dict[str, Any] | None) -> None:
@@ -1486,7 +1683,7 @@ def build_answer(task: dict[str, Any], raw: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# LLM-решатель (OpenAI-совместимый API: Gemini, Groq, OpenRouter, ...)
+# LLM-решатель (OpenAI-совместимый API: Cloudflare, Gemini, DeepSeek, ...)
 # ---------------------------------------------------------------------------
 
 SUPPORTED_LLM_TYPES = {
@@ -1646,14 +1843,118 @@ def validate_answer_payload(
     return False, "неизвестный тип ответа"
 
 
+def _option_number(
+    task: dict[str, Any],
+    option_id: Any,
+    *,
+    types: tuple[str, ...] | None = None,
+    exclude_types: tuple[str, ...] | None = None,
+) -> str:
+    """Номер варианта в той же нумерации, что видит LLM в промпте."""
+    options = (task.get("answer") or {}).get("options") or []
+    subset: list[dict[str, Any]] = []
+    for option in options:
+        option_type = str(option.get("type") or "")
+        if types is not None and not any(
+            value in option_type for value in types
+        ):
+            continue
+        if exclude_types and any(
+            value in option_type for value in exclude_types
+        ):
+            continue
+        subset.append(option)
+    for index, option in enumerate(subset, start=1):
+        if str(option.get("id")) == str(option_id):
+            return str(index)
+    return str(option_id)
+
+
+def render_answer_payload(
+    task: dict[str, Any], payload: dict[str, Any]
+) -> str:
+    """Показать ответ в виде, понятном человеку и модели."""
+    task_type = answer_type(task) or str(payload.get("@answer_type") or "")
+
+    if task_type == "answer/single":
+        return _option_number(task, payload.get("id"))
+
+    if task_type == "answer/multiple":
+        ids = payload.get("ids") or []
+        return ", ".join(_option_number(task, value) for value in ids)
+
+    if task_type == "answer/order":
+        ids = payload.get("ids_order") or []
+        return " → ".join(_option_number(task, value) for value in ids)
+
+    if task_type == "answer/number":
+        values = payload.get("number")
+        if isinstance(values, list):
+            return "; ".join(str(value) for value in values)
+        return str(values)
+
+    if task_type == "answer/number/interval":
+        return str(payload.get("number"))
+
+    if task_type == "answer/string":
+        values = payload.get("string") or []
+        return " | ".join(str(value) for value in values)
+
+    if task_type == "answer/string/multiple":
+        answers = payload.get("answers") or []
+        return " ||| ".join(
+            " | ".join(str(value) for value in (item.get("strings") or []))
+            for item in answers
+            if isinstance(item, dict)
+        )
+
+    if task_type == "answer/match":
+        matches = payload.get("match") or {}
+        pairs: list[str] = []
+        for source_id, target_ids in matches.items():
+            source_number = _option_number(
+                task, source_id, types=("match/source",)
+            )
+            target_numbers = [
+                _option_number(task, value, types=("match/target",))
+                for value in (target_ids or [])
+            ]
+            pairs.append(f"{source_number}-{'/'.join(target_numbers)}")
+        return ", ".join(pairs)
+
+    if task_type == "answer/groups":
+        parts: list[str] = []
+        for group in payload.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            group_number = _option_number(
+                task, group.get("group_id"), types=("group",)
+            )
+            item_numbers = [
+                _option_number(task, value, exclude_types=("group",))
+                for value in (group.get("options_ids") or [])
+            ]
+            parts.append(
+                f"группа {group_number}: {', '.join(item_numbers)}"
+            )
+        return "; ".join(parts)
+
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Достать первый JSON-объект из ответа модели, даже если есть ```json."""
+    """Достать JSON-объект ответа модели, даже если есть ```json.
+
+    Если модель нарассуждала несколько JSON-объектов, выбираем последний
+    с полем ``answer``: именно он обычно является итоговым ответом.
+    """
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
 
     decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
     for index, char in enumerate(cleaned):
         if char != "{":
             continue
@@ -1662,7 +1963,12 @@ def extract_json_object(text: str) -> dict[str, Any]:
         except ValueError:
             continue
         if isinstance(value, dict):
+            found.append(value)
+    for value in reversed(found):
+        if "answer" in value:
             return value
+    if found:
+        return found[0]
     raise CdzError("LLM не вернула JSON-объект.")
 
 
@@ -1670,7 +1976,7 @@ def llm_chat(
     config: LlmConfig,
     messages: list[dict[str, Any]],
     *,
-    max_tokens: int = 2000,
+    max_tokens: int = 6000,
     temperature: float = 0.2,
     debug: bool = False,
 ) -> str:
@@ -1685,6 +1991,8 @@ def llm_chat(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if config.reasoning_effort:
+        body["reasoning_effort"] = config.reasoning_effort
 
     last_error = ""
     for attempt in range(1, 4):
@@ -1701,6 +2009,14 @@ def llm_chat(
             time.sleep(delay)
             continue
 
+        if response.status_code == 429:
+            text = response.text or ""
+            if "daily free allocation" in text or "used up" in text:
+                raise LlmQuotaExceeded(
+                    "LLM: дневная бесплатная квота Cloudflare исчерпана. "
+                    "Подожди сброса квоты (00:00 UTC) или подключи другого "
+                    "OpenAI-совместимого провайдера через LLM_BASE_URL."
+                )
         if response.status_code in (429, 500, 502, 503, 504):
             last_error = f"HTTP {response.status_code}: {response.text[:300]}"
             if attempt == 3:
@@ -1724,6 +2040,15 @@ def llm_chat(
                 f"(HTTP {response.status_code}). Проверь LLM_API_KEY в .env.\n"
                 f"{response.text[:500]}"
             )
+        if (
+            response.status_code == 400
+            and "max_tokens" in response.text
+            and "max_completion_tokens" in response.text
+        ):
+            body.pop("max_tokens", None)
+            body["max_completion_tokens"] = max_tokens
+            print("⏳ LLM: повторяю запрос с max_completion_tokens...")
+            continue
         if not response.ok:
             raise CdzError(
                 f"LLM API: HTTP {response.status_code}\n{response.text[:1000]}"
@@ -1737,10 +2062,16 @@ def llm_chat(
         if debug:
             print("\n[LLM raw]", json.dumps(data, ensure_ascii=False)[:3000])
 
+        if data.get("success") is False:
+            errors = data.get("errors") or data.get("messages") or []
+            raise CdzError(f"LLM API вернула ошибку: {errors}")
+
         choices = data.get("choices") or []
         if not choices:
             raise CdzError("LLM API вернула пустой ответ.")
-        content = (choices[0].get("message") or {}).get("content")
+        choice = choices[0]
+        message = choice.get("message") or {}
+        content = message.get("content")
         if isinstance(content, list):
             content = "".join(
                 str(part.get("text") or "")
@@ -1748,7 +2079,19 @@ def llm_chat(
                 if isinstance(part, dict)
             )
         if not isinstance(content, str) or not content.strip():
-            raise CdzError("LLM API вернула пустой текст ответа.")
+            # Некоторые reasoning-модели при исчерпании max_tokens
+            # оставляют пустой content, но кладут ответ в reasoning.
+            reasoning = message.get("reasoning")
+            if isinstance(reasoning, str) and reasoning.strip():
+                content = reasoning
+        if not isinstance(content, str) or not content.strip():
+            finish_reason = choice.get("finish_reason") or "unknown"
+            usage = data.get("usage") or {}
+            raise CdzError(
+                "LLM API вернула пустой текст ответа "
+                f"(finish_reason={finish_reason}, usage={usage}). "
+                "Увеличь LLM_MAX_TOKENS или LLM_TIMEOUT."
+            )
         return content.strip()
 
     raise CdzError(f"LLM API недоступна: {last_error}")
@@ -1808,7 +2151,11 @@ def _llm_options_block(task: dict[str, Any]) -> str:
 
 
 def build_llm_prompt(
-    task: dict[str, Any], *, subject: str = "", title: str = ""
+    task: dict[str, Any],
+    *,
+    subject: str = "",
+    title: str = "",
+    wrong_answers: list[dict[str, Any]] | None = None,
 ) -> str:
     task_type = answer_type(task)
     parts: list[str] = []
@@ -1821,6 +2168,23 @@ def build_llm_prompt(
     options_block = _llm_options_block(task)
     if options_block:
         parts.append(options_block)
+
+    if wrong_answers:
+        lines = [
+            "Ранее на это задание уже отправлялись ответы, и сервер "
+            "признал их неверными:"
+        ]
+        for record in wrong_answers:
+            answer = record.get("answer") if isinstance(record, dict) else None
+            if not isinstance(answer, dict) or not answer:
+                continue
+            lines.append(f"- {render_answer_payload(task, answer)}")
+        if len(lines) > 1:
+            lines.append(
+                "Не повторяй эти ответы. Перепроверь решение и предложи "
+                "другой ответ."
+            )
+            parts.append("\n".join(lines))
 
     instruction = TYPE_INSTRUCTIONS.get(task_type, "")
     if task_type == "answer/number":
@@ -1921,6 +2285,7 @@ def solve_task_with_llm(
     *,
     subject: str = "",
     title: str = "",
+    wrong_answers: list[dict[str, Any]] | None = None,
     debug: bool = False,
 ) -> tuple[dict[str, Any], float, str] | None:
     task_type = answer_type(task)
@@ -1930,8 +2295,17 @@ def solve_task_with_llm(
         )
         return None
 
-    prompt = build_llm_prompt(task, subject=subject, title=title)
-    images = collect_task_images(session, auth, task)
+    prompt = build_llm_prompt(
+        task,
+        subject=subject,
+        title=title,
+        wrong_answers=wrong_answers,
+    )
+    images = (
+        collect_task_images(session, auth, task)
+        if config.send_images
+        else []
+    )
     if images:
         print(f"🖼 Передаю изображений в LLM: {len(images)}.")
 
@@ -1956,7 +2330,24 @@ def solve_task_with_llm(
         {"role": "user", "content": user_content},
     ]
 
-    raw_text = llm_chat(config, messages, debug=debug)
+    try:
+        raw_text = llm_chat(
+            config, messages, max_tokens=config.max_tokens, debug=debug
+        )
+    except CdzError as exc:
+        message = str(exc).lower()
+        if not images or not any(
+            marker in message for marker in ("400", "422", "image")
+        ):
+            raise
+        print(
+            "⚠ LLM не приняла изображения — повторяю запрос без них. "
+            "Для текстовой модели отключи изображения через LLM_IMAGES=0."
+        )
+        messages[1]["content"] = [{"type": "text", "text": prompt}]
+        raw_text = llm_chat(
+            config, messages, max_tokens=config.max_tokens, debug=debug
+        )
     if debug:
         print("\n[LLM text]", raw_text[:3000])
 
@@ -2225,6 +2616,7 @@ def run_auto(
     already_answered: dict[str, Any] | None = None,
     source_attempt_id: int | None = None,
     answers_file: str | None = None,
+    ignore_known: bool = False,
     dry_run: bool = False,
     complete_mode: str = "auto",
     save_answers: bool = True,
@@ -2245,6 +2637,7 @@ def run_auto(
 
     source_result: dict[str, Any] | None = None
     source_answers: dict[str, dict[str, Any]] = {}
+    source_wrong: dict[str, dict[str, Any]] = {}
     if source:
         source_result = fetch_attempt_result(
             session,
@@ -2254,27 +2647,57 @@ def run_auto(
         )
         if source_result:
             source_answers = extract_correct_answers(source_result)
-            print(
-                "Источник ответов: попытка "
-                f"{source.get('attempt_id')} "
-                f"({source.get('got_score')}/{source.get('max_score')}), "
-                f"верных ответов: {len(source_answers)}."
-            )
+            source_wrong = extract_wrong_answers(source_result)
+            if ignore_known:
+                print(
+                    f"Источник ответов: попытка {source.get('attempt_id')} "
+                    "(верные ответы игнорируются, все задания решает LLM)."
+                )
+            else:
+                print(
+                    "Источник ответов: попытка "
+                    f"{source.get('attempt_id')} "
+                    f"({source.get('got_score')}/{source.get('max_score')}), "
+                    f"верных ответов: {len(source_answers)}."
+                )
+            if source_wrong:
+                print(
+                    "Неверных ответов в источнике: "
+                    f"{len(source_wrong)} — передам их LLM как подсказку."
+                )
         else:
             print(
                 "⚠ Результаты попытки-источника пока недоступны. "
                 "Буду использовать только банк ответов."
             )
 
+    wrong_known = load_wrong_answers(WRONG_ANSWERS_PATH)
+    for task_id, record in source_wrong.items():
+        merge_wrong_answer(wrong_known, task_id, record)
+    if save_answers and source_wrong:
+        save_wrong_answers(WRONG_ANSWERS_PATH, wrong_known)
+        print(
+            "История ошибок обновлена: "
+            f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
+            f"(+{len(source_wrong)})."
+        )
+
     known = load_answer_bank(ANSWER_BANK_PATH)
     known.update(source_answers)
 
-    if answers_file:
+    if answers_file and not ignore_known:
         explicit = load_answer_bank(Path(answers_file).expanduser())
         known.update(explicit)
         print(
             f"Дополнительный файл ответов: {answers_file} "
             f"({len(explicit)} шт.)."
+        )
+
+    if ignore_known:
+        known = {}
+        source_answers = {}
+        print(
+            "Известные ответы игнорируются — все задания будет решать LLM."
         )
 
     if attempt is None:
@@ -2301,10 +2724,11 @@ def run_auto(
 
     task_ids = [str(task.get("id")) for _group, task in tasks]
     known_count = sum(1 for task_id in task_ids if task_id in known)
+    wrong_count = sum(1 for task_id in task_ids if wrong_known.get(task_id))
     llm_state = "включена" if llm else "выключена"
     print(
         f"\nЗаданий: {len(tasks)}; известных ответов: {known_count}; "
-        f"LLM: {llm_state}."
+        f"прошлых ошибок: {wrong_count}; LLM: {llm_state}."
     )
     if not known_count and not llm:
         raise CdzError(
@@ -2341,8 +2765,11 @@ def run_auto(
                     task,
                     subject=subject,
                     title=title,
+                    wrong_answers=wrong_known.get(task_id),
                     debug=debug_llm,
                 )
+            except LlmQuotaExceeded:
+                raise
             except CdzError as exc:
                 print(f"\n⚠ LLM: {exc}")
                 solution = None
@@ -2461,6 +2888,21 @@ def run_auto(
                 f"(+{len(verified)})."
             )
 
+        actual_wrong = extract_wrong_answers(final_result)
+        wrong_bank = load_wrong_answers(WRONG_ANSWERS_PATH)
+        for task_id, record in actual_wrong.items():
+            merge_wrong_answer(wrong_bank, task_id, record)
+        for task_id, payload in verified.items():
+            forget_wrong_answer(wrong_bank, task_id, payload)
+        if actual_wrong or wrong_bank:
+            save_wrong_answers(WRONG_ANSWERS_PATH, wrong_bank)
+        if actual_wrong:
+            print(
+                "История ошибок обновлена: "
+                f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
+                f"(+{len(actual_wrong)})."
+            )
+
 
 # ---------------------------------------------------------------------------
 # Команды CLI
@@ -2498,6 +2940,87 @@ def resolve_period(args: argparse.Namespace) -> tuple[date, date]:
     if date_from > date_to:
         date_from, date_to = date_to, date_from
     return date_from, date_to
+
+
+def fetch_library_materials(
+    session: requests.Session,
+    auth: UchebnikSession,
+    *,
+    grade: int | None = None,
+    tag: str | None = None,
+    alias: str | None = None,
+    search: str | None = None,
+    page: int = 1,
+    per_page: int = 20,
+) -> dict[str, Any]:
+    """Поиск материалов в библиотеке МЭШ."""
+    headers = test_headers(auth)
+    headers["X-Mes-Subsystem"] = "library"
+    params: dict[str, Any] = {"page": page, "per_page": per_page}
+    if grade is not None:
+        params["class_level_ids"] = str(grade)
+    if tag:
+        params["tags"] = tag
+    if alias:
+        params["aliases"] = alias
+    if search:
+        params["search"] = search
+
+    resp = session.get(
+        LIBRARY_SEARCH_URL, headers=headers, params=params, timeout=60
+    )
+    check_response(resp, "Поиск в библиотеке МЭШ")
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise CdzError("Библиотека вернула не JSON.") from exc
+
+
+def cmd_library(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    session = make_session(cfg.token)
+    auth = authenticate_uchebnik(session, cfg)
+    data = fetch_library_materials(
+        session,
+        auth,
+        grade=args.grade,
+        tag=args.tag,
+        alias=args.alias,
+        search=args.search,
+        page=args.page,
+        per_page=args.per_page,
+    )
+
+    page = data.get("page") or {}
+    total = page.get("total_entities") or 0
+    items = data.get("data") or []
+    print(f"Найдено материалов: {total}.")
+    for index, item in enumerate(items, start=1):
+        name = item.get("name") or item.get("title") or ""
+        tags = ", ".join(
+            str(tag.get("name") or tag)
+            for tag in (item.get("tags") or [])
+        )
+        classes = ", ".join(item.get("class_level_ids") or [])
+        print(
+            f"{index:3}. {item.get('id')}  {item.get('type') or item.get('alias')}"
+            f"  {name}"
+        )
+        details = []
+        if classes:
+            details.append(f"классы: {classes}")
+        if tags:
+            details.append(f"теги: {tags}")
+        if item.get("uuid"):
+            details.append(f"uuid: {item['uuid']}")
+        if details:
+            print("     " + "; ".join(details))
+    if total > len(items):
+        print(
+            f"... показано {len(items)} из {total}; "
+            "следующая страница — --page."
+        )
+    return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -2702,19 +3225,32 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     llm: LlmConfig | None = None
     if args.solver != "off":
-        llm = load_llm_config(
-            model=args.llm_model, base_url=args.llm_base_url
-        )
+        try:
+            llm = load_llm_config(
+                model=args.llm_model,
+                base_url=args.llm_base_url,
+                send_images=False if args.no_llm_images else None,
+            )
+        except CdzError as exc:
+            if args.solver == "llm":
+                raise
+            print(f"\n⚠ LLM не настроена: {exc}")
         if llm:
-            print(f"\nLLM: {llm.model} ({llm.base_url})")
+            images_state = "вкл" if llm.send_images else "выкл"
+            print(
+                f"\nLLM: {llm.model} ({llm.base_url}); "
+                f"изображения: {images_state}."
+            )
         elif args.solver == "llm":
             raise CdzError(
-                "LLM не настроена. Добавь в .env:\n"
-                "  LLM_API_KEY=твой_ключ\n"
-                f"  LLM_BASE_URL={DEFAULT_LLM_BASE_URL}\n"
-                f"  LLM_MODEL={DEFAULT_LLM_MODEL}\n"
-                "Ключ Gemini можно получить здесь: "
-                "https://aistudio.google.com/apikey"
+                "LLM не настроена. Добавь в .env для Cloudflare Workers AI:\n"
+                "  LLM_API_KEY=токен_API\n"
+                "  LLM_ACCOUNT_ID=id_аккаунта\n"
+                "  LLM_BASE_URL=https://api.cloudflare.com/client/v4/"
+                "accounts/{account_id}/ai/v1\n"
+                f"  LLM_MODEL={CLOUDFLARE_LLM_MODEL}\n"
+                "Токен: https://dash.cloudflare.com/profile/api-tokens\n"
+                "Account ID: https://dash.cloudflare.com (справа)"
             )
         else:
             print(
@@ -2724,6 +3260,12 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     if not 0.0 <= args.min_confidence <= 1.0:
         raise CdzError("--min-confidence должен быть от 0 до 1.")
+
+    if args.ignore_known and llm is None:
+        raise CdzError(
+            "--ignore-known требует настроенной LLM: укажи --solver llm "
+            "и заполни LLM_API_KEY в .env."
+        )
 
     run_auto(
         session,
@@ -2736,6 +3278,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         already_answered=already_answered,
         source_attempt_id=args.source_attempt,
         answers_file=args.answers,
+        ignore_known=args.ignore_known,
         dry_run=args.dry_run,
         complete_mode=args.complete,
         save_answers=not args.no_save_answers,
@@ -2743,6 +3286,28 @@ def cmd_auto(args: argparse.Namespace) -> int:
         min_confidence=args.min_confidence,
         debug_llm=args.debug_llm,
     )
+    return 0
+
+
+def cmd_llm_check(args: argparse.Namespace) -> int:
+    cfg = load_llm_config(
+        model=args.llm_model, base_url=args.llm_base_url, send_images=False
+    )
+    if not cfg:
+        raise CdzError(
+            "LLM не настроена. Заполни LLM_API_KEY и LLM_ACCOUNT_ID в .env."
+        )
+    print(f"LLM: {cfg.model}")
+    print(f"Endpoint: {cfg.base_url}")
+    print("Отправляю тестовый запрос...")
+    text = llm_chat(
+        cfg,
+        [{"role": "user", "content": "Ответь ровно одним словом: работает"}],
+        max_tokens=50,
+        temperature=0.0,
+        debug=args.debug_llm,
+    )
+    print("Ответ LLM:", text)
     return 0
 
 
@@ -2762,6 +3327,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cdz.py auto --index 1 --source-attempt 423744210\n"
             "  python cdz.py auto --index 1 --solver llm\n"
             "  python cdz.py auto --index 1 --dry-run\n"
+            "  python cdz.py llm-check\n"
             "  python cdz.py show attempts/attempt_....json\n"
         ),
     )
@@ -2788,6 +3354,33 @@ def build_parser() -> argparse.ArgumentParser:
             default=12,
             help="сколько уроков запрашивать параллельно (по умолчанию 12)",
         )
+
+    library_parser = subparsers.add_parser(
+        "library", help="найти материалы в библиотеке МЭШ (например, ЦДЗ)"
+    )
+    library_parser.add_argument(
+        "--grade", type=int, help="класс, например 10"
+    )
+    library_parser.add_argument(
+        "--tag", help="тег материала, например цдз"
+    )
+    library_parser.add_argument(
+        "--type",
+        dest="alias",
+        help="тип материала, например test_specification",
+    )
+    library_parser.add_argument("--search", help="поисковый запрос")
+    library_parser.add_argument(
+        "--page", type=int, default=1, help="номер страницы (с 1)"
+    )
+    library_parser.add_argument(
+        "--per-page",
+        type=int,
+        default=20,
+        dest="per_page",
+        help="сколько материалов показать (по умолчанию 20)",
+    )
+    library_parser.set_defaults(func=cmd_library)
 
     list_parser = subparsers.add_parser(
         "list", help="показать список доступных ЦДЗ"
@@ -2885,6 +3478,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="не пропускать задания, ответы на которые уже были отправлены",
     )
     auto_parser.add_argument(
+        "--ignore-known",
+        dest="ignore_known",
+        action="store_true",
+        help=(
+            "не использовать банк и попытки-источники: все задания "
+            "решать через LLM (для проверки)"
+        ),
+    )
+    auto_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="подобрать ответы и показать их, но ничего не отправлять",
@@ -2921,11 +3523,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auto_parser.add_argument(
         "--llm-model",
-        help="модель LLM (по умолчанию из LLM_MODEL или gemini-2.5-flash)",
+        help=(
+            "модель LLM (по умолчанию из LLM_MODEL; для Cloudflare — "
+            f"{CLOUDFLARE_LLM_MODEL})"
+        ),
     )
     auto_parser.add_argument(
         "--llm-base-url",
         help="OpenAI-совместимый base URL LLM (по умолчанию из LLM_BASE_URL)",
+    )
+    auto_parser.add_argument(
+        "--no-llm-images",
+        dest="no_llm_images",
+        action="store_true",
+        help="не отправлять изображения в LLM (для текстовых моделей)",
     )
     auto_parser.add_argument(
         "--debug-llm",
@@ -2933,6 +3544,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="показывать сырые запросы и ответы LLM",
     )
     auto_parser.set_defaults(func=cmd_auto)
+
+    llm_check_parser = subparsers.add_parser(
+        "llm-check",
+        help="проверить настройки LLM и отправить тестовый запрос",
+    )
+    llm_check_parser.add_argument(
+        "--llm-model", help="переопределить модель"
+    )
+    llm_check_parser.add_argument(
+        "--llm-base-url", help="переопределить base URL"
+    )
+    llm_check_parser.add_argument(
+        "--debug-llm",
+        action="store_true",
+        help="показать сырой ответ LLM",
+    )
+    llm_check_parser.set_defaults(func=cmd_llm_check)
 
     show_parser = subparsers.add_parser(
         "show", help="показать задания из сохранённой попытки"
