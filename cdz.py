@@ -340,9 +340,9 @@ def load_llm_config(
 def make_session(token: str) -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
-    # Этих двух cookie достаточно и для school.mos.ru, и для OAuth в uchebnik.mos.ru.
     session.cookies.set("auth_token", token, domain=".mos.ru", path="/")
     session.cookies.set("aupd_token", token, domain=".mos.ru", path="/")
+    print(f"[debug] Сессия создана. Куки: {len(session.cookies)} шт.")
     return session
 
 
@@ -605,8 +605,10 @@ def authenticate_uchebnik(
 ) -> UchebnikSession:
     state = "cdz-" + uuid.uuid4().hex
     auth_url = OAUTH_URL.format(state=state)
+    print(f"[debug] OAuth: запрос к {auth_url[:80]}...")
 
     resp = session.get(auth_url, timeout=30)
+    print(f"[debug] OAuth: статус {resp.status_code}, редиректов {len(resp.history)}")
     check_response(resp, "Ошибка OAuth-авторизации в библиотеке МЭШ")
 
     code = None
@@ -616,17 +618,14 @@ def authenticate_uchebnik(
         match = re.search(r"code=([a-f0-9-]+)", urllib.parse.unquote(candidate))
         if match:
             code = match.group(1)
+            print(f"[debug] OAuth: найден code={code[:8]}...")
             break
 
     if not code:
-        print("=== OAuth отладка ===")
-        print("URL после редиректов:", resp.url)
-        print("История редиректов:")
+        print("[debug] OAuth: code не найден. Вот что было:")
+        print(f"[debug]   Итоговый URL: {resp.url}")
         for h in resp.history:
-            print(" -", h.status_code, h.url, "->", h.headers.get("Location", ""))
-        print("Тело ответа (первые 1000 символов):")
-        print((resp.text or "")[:1000])
-        print("=== Конец отладки ===")
+            print(f"[debug]   Redirect: {h.status_code} -> {h.headers.get('Location', '')[:100]}")
         raise CdzError(
             "Не удалось получить OAuth-код. Возможно, токен МЭШ не подходит "
             "для библиотеки uchebnik.mos.ru."
@@ -691,12 +690,12 @@ def test_headers(auth: UchebnikSession) -> dict[str, str]:
 def get_challenge_info(
     session: requests.Session, auth: UchebnikSession, challenge_id: str
 ) -> dict[str, Any] | None:
-    resp = session.get(
-        f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/{challenge_id}/info",
-        headers=test_headers(auth),
-        timeout=30,
-    )
+    url = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/{challenge_id}/info"
+    print(f"[debug] info: GET {url}")
+    resp = session.get(url, headers=test_headers(auth), timeout=30)
+    print(f"[debug] info: статус {resp.status_code}")
     if not resp.ok:
+        print(f"[debug] info: ответ {resp.text[:200]}")
         return None
     try:
         return resp.json()
@@ -724,21 +723,42 @@ def start_attempt(
         "context": player.get("context", ""),
         "contextCorrupted": False,
     }
+
+    print(f"[debug] start-attempt: challenge_id={challenge_id}")
+    print(f"[debug] start-attempt: actor={str(body.get('actorParam', ''))[:80]}")
+    print(f"[debug] start-attempt: registration={str(body.get('registrationParam', ''))[:80]}")
+    print(f"[debug] start-attempt: context={str(body.get('context', ''))[:80]}")
+    print(f"[debug] start-attempt: activityId={str(body.get('activityIdParam', ''))[:80]}")
+
+    url = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/{challenge_id}/start-attempt"
+    print(f"[debug] start-attempt: POST {url}")
+
     resp = session.post(
-        f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/"
-        f"{challenge_id}/start-attempt",
+        url,
         headers=test_headers(auth),
         json=body,
         timeout=30,
     )
+
+    print(f"[debug] start-attempt: статус {resp.status_code}")
+    
+    if not resp.ok:
+        print(f"[debug] start-attempt: тело ошибки {resp.text[:500]}")
+
     check_response(resp, "Не удалось начать попытку прохождения ЦДЗ")
+    
     data = resp.json()
-    if not data.get("challenge_attempt_id") and not data.get("id"):
+    attempt_id = data.get("challenge_attempt_id") or data.get("id")
+    print(f"[debug] start-attempt: attempt_id={attempt_id}")
+    
+    if not attempt_id:
+        print(f"[debug] start-attempt: ответ сервера {json.dumps(data, ensure_ascii=False)[:500]}")
         raise CdzError(
             "Сервер не вернул id попытки:\n"
             + json.dumps(data, ensure_ascii=False)[:500]
         )
-    data.setdefault("challenge_attempt_id", data.get("id"))
+    
+    data.setdefault("challenge_attempt_id", attempt_id)
     return data
 
 
@@ -3205,6 +3225,9 @@ def submit_answer(
         "answer": payload,
     }
 
+    print(f"[debug] answer: task_id={task_id}, attempt_id={attempt_id}")
+    print(f"[debug] answer: payload={json.dumps(payload, ensure_ascii=False)[:200]}")
+
     if dry_run:
         print("\n[dry-run] Ответ не отправлен:")
         print(json.dumps(body, ensure_ascii=False, indent=2))
@@ -3223,6 +3246,7 @@ def submit_answer(
         "Content-Type": f"multipart/form-data; boundary={boundary}",
     }
 
+    print(f"[debug] answer: отправка POST {ANSWER_URL}")
     try:
         resp = session.post(
             ANSWER_URL,
@@ -3232,14 +3256,18 @@ def submit_answer(
         )
     except requests.RequestException as exc:
         print(f"✗ Сетевая ошибка: {exc}")
+        print(f"[debug] answer: сетевая ошибка {exc}")
         return False
+
+    print(f"[debug] answer: статус {resp.status_code}")
 
     if not resp.ok:
         print(f"✗ Сервер отклонил ответ: HTTP {resp.status_code}")
-        print((resp.text or "")[:1000])
+        print(f"[debug] answer: ответ сервера {resp.text[:500]}")
         return False
 
     text = (resp.text or "").strip()
+    print(f"[debug] answer: тело ответа {text[:200]}")
     if text:
         print(f"✓ Ответ отправлен (HTTP {resp.status_code}): {text[:300]}")
     else:
