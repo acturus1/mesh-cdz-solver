@@ -619,6 +619,14 @@ def authenticate_uchebnik(
             break
 
     if not code:
+        print("=== OAuth отладка ===")
+        print("URL после редиректов:", resp.url)
+        print("История редиректов:")
+        for h in resp.history:
+            print(" -", h.status_code, h.url, "->", h.headers.get("Location", ""))
+        print("Тело ответа (первые 1000 символов):")
+        print((resp.text or "")[:1000])
+        print("=== Конец отладки ===")
         raise CdzError(
             "Не удалось получить OAuth-код. Возможно, токен МЭШ не подходит "
             "для библиотеки uchebnik.mos.ru."
