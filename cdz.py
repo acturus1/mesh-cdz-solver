@@ -1582,6 +1582,80 @@ def all_tasks(attempt: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, A
     return tasks
 
 
+def format_task_numbers(numbers: set[int]) -> str:
+    """Компактно показать номера заданий: 1-3, 5, 8-10."""
+    if not numbers:
+        return "—"
+    parts: list[str] = []
+    ordered = sorted(numbers)
+    start = prev = ordered[0]
+    for number in ordered[1:]:
+        if number == prev + 1:
+            prev = number
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = number
+    parts.append(str(start) if start == prev else f"{start}-{prev}")
+    return ", ".join(parts)
+
+
+def parse_task_numbers(
+    spec: str | None, total: int | None = None
+) -> set[int] | None:
+    """Разобрать диапазон заданий: 1-5, 3, 2-4,7,9-10.
+
+    Номера считаются с единицы. Пустой spec означает все задания.
+    """
+    if spec is None or not str(spec).strip():
+        return None
+
+    numbers: set[int] = set()
+    for chunk in re.split(r"[,;\s]+", str(spec).strip()):
+        if not chunk:
+            continue
+        match = re.fullmatch(r"(\d+)\s*[-:–—]\s*(\d+)", chunk)
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            if start > end:
+                start, end = end, start
+            if start < 1:
+                raise CdzError(
+                    "Номера заданий начинаются с 1, а не с 0."
+                )
+            numbers.update(range(start, end + 1))
+            continue
+        if chunk.isdigit():
+            number = int(chunk)
+            if number < 1:
+                raise CdzError(
+                    "Номера заданий начинаются с 1, а не с 0."
+                )
+            numbers.add(number)
+            continue
+        raise CdzError(
+            f"Неверный диапазон заданий: {chunk!r}. "
+            "Примеры: 1-5, 3, 2-4,7,9-10."
+        )
+
+    if not numbers:
+        raise CdzError("Диапазон заданий пуст.")
+    ensure_task_numbers(numbers, total)
+    return numbers
+
+
+def ensure_task_numbers(
+    numbers: set[int] | None, total: int | None
+) -> None:
+    if numbers is None or total is None:
+        return
+    extra = {number for number in numbers if number > total}
+    if extra:
+        raise CdzError(
+            f"В ЦДЗ всего {total} заданий, а указаны номера "
+            f"{format_task_numbers(extra)}."
+        )
+
+
 def print_task(
     task: dict[str, Any],
     number: int,
@@ -2238,6 +2312,55 @@ def render_answer_payload(
         return "; ".join(parts)
 
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _safe_render_answer(
+    task: dict[str, Any], payload: dict[str, Any]
+) -> str:
+    try:
+        return render_answer_payload(task, payload)
+    except Exception:
+        return json.dumps(payload, ensure_ascii=False)
+
+
+def print_first_task_summary(
+    tasks: list[tuple[dict[str, Any], dict[str, Any]]],
+    answers: dict[str, dict[str, Any]] | None = None,
+    extra_answers: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Показать первый вопрос ЦДЗ и известные ответы по всем заданиям."""
+    if not tasks:
+        return
+
+    answer_map = dict(answers or {})
+    answer_map.update(extra_answers or {})
+    first_task = tasks[0][1]
+    first_id = str(first_task.get("id"))
+
+    print("\n" + "#" * 80)
+    print("ИТОГОВАЯ СВОДКА ЦДЗ")
+    print("#" * 80)
+    print("\nПервый вопрос ЦДЗ:")
+    print_task(first_task, 1, len(tasks))
+
+    first_payload = answer_map.get(first_id)
+    if first_payload:
+        print(
+            "\nОтвет на первый вопрос: "
+            + _safe_render_answer(first_task, first_payload)
+        )
+    else:
+        print("\nОтвет на первый вопрос: неизвестен.")
+
+    print("\nОтветы по всем заданиям ЦДЗ:")
+    for number, (_group, task) in enumerate(tasks, start=1):
+        task_id = str(task.get("id"))
+        payload = answer_map.get(task_id)
+        if payload:
+            answer_text = _safe_render_answer(task, payload)
+        else:
+            answer_text = "неизвестен"
+        print(f"  {number}. [id {task_id}] {answer_text}")
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
@@ -3144,6 +3267,7 @@ def run_attempt(
     already_answered: dict[str, Any] | None = None,
     dry_run: bool = False,
     complete_mode: str = "ask",
+    task_numbers: set[int] | None = None,
 ) -> None:
     attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
     if not attempt_id:
@@ -3152,6 +3276,7 @@ def run_attempt(
     tasks = all_tasks(attempt)
     if not tasks:
         raise CdzError("В попытке нет заданий.")
+    ensure_task_numbers(task_numbers, len(tasks))
 
     already_answered = already_answered or {}
     had_answers_before = bool(already_answered)
@@ -3159,10 +3284,25 @@ def run_attempt(
     skipped = 0
     failed = 0
 
+    def show_summary() -> None:
+        try:
+            bank = load_answer_bank(ANSWER_BANK_PATH)
+        except CdzError:
+            bank = {}
+        print_first_task_summary(tasks, bank, already_answered)
+
     print(f"\nВ попытке {len(tasks)} заданий. Попытка №{attempt_id}.")
+    if task_numbers is not None:
+        print(
+            "Выполняю только задания: "
+            f"{format_task_numbers(task_numbers)}."
+        )
     print("Enter — пропустить задание, q — выйти, ? — помощь.")
 
+    raw = ""
     for number, (_group, task) in enumerate(tasks, start=1):
+        if task_numbers is not None and number not in task_numbers:
+            continue
         task_id = task.get("id")
         if str(task_id) in already_answered and not dry_run:
             print(
@@ -3228,10 +3368,12 @@ def run_attempt(
 
     if dry_run:
         print("Режим dry-run: ничего не отправлено и попытка не завершена.")
+        show_summary()
         return
 
     if submitted == 0 and not had_answers_before:
         print("Не отправлено ни одного ответа — завершать попытку не буду.")
+        show_summary()
         return
 
     should_complete = complete_mode == "yes"
@@ -3244,6 +3386,7 @@ def run_attempt(
                 "Открыть ЦДЗ: "
                 f"{UCHEBNIK_BASE}/exam/challenge/{challenge_id}"
             )
+        show_summary()
         return
 
     if not challenge_id:
@@ -3251,6 +3394,7 @@ def run_attempt(
             "⚠ Неизвестен challenge_id — не могу завершить попытку. "
             "Ответы при этом уже отправлены. Заверши ЦДЗ вручную на сайте."
         )
+        show_summary()
         return
 
     print("\nЗавершаю попытку...")
@@ -3259,6 +3403,7 @@ def run_attempt(
         print("✓ Попытка завершена.")
         if result:
             print(json.dumps(result, ensure_ascii=False, indent=2)[:2000])
+    show_summary()
 
 
 def format_duration(seconds: float) -> str:
@@ -3362,6 +3507,7 @@ def run_auto(
     duration_jitter_minutes: float = 0.0,
     title_hint: str = "",
     subject_hint: str = "",
+    task_numbers: set[int] | None = None,
 ) -> None:
     already_answered = {
         str(key): value for key, value in (already_answered or {}).items()
@@ -3460,11 +3606,16 @@ def run_auto(
     tasks = all_tasks(attempt)
     if not tasks:
         raise CdzError("В попытке нет заданий.")
+    ensure_task_numbers(task_numbers, len(tasks))
+
+    def show_summary() -> None:
+        print_first_task_summary(tasks, known, already_answered)
 
     pending_tasks = [
         task
-        for _group, task in tasks
-        if str(task.get("id")) not in already_answered
+        for number, (_group, task) in enumerate(tasks, start=1)
+        if (task_numbers is None or number in task_numbers)
+        and str(task.get("id")) not in already_answered
     ]
 
     subject = subject_hint or (item.subject if item else "")
@@ -3519,6 +3670,12 @@ def run_auto(
         f"\nЗаданий: {len(tasks)}; известных ответов: {known_count}; "
         f"прошлых ошибок: {wrong_count}; LLM: {llm_state}."
     )
+    if task_numbers is not None:
+        print(
+            "Диапазон заданий: "
+            f"{format_task_numbers(task_numbers)}; "
+            f"к выполнению: {len(pending_tasks)}."
+        )
 
     attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
 
@@ -3576,6 +3733,8 @@ def run_auto(
     unresolved = 0
 
     for number, (_group, task) in enumerate(tasks, start=1):
+        if task_numbers is not None and number not in task_numbers:
+            continue
         task_id = str(task.get("id"))
         slot = slot_by_task.get(task_id)
         if slot is not None and not dry_run:
@@ -3655,6 +3814,7 @@ def run_auto(
             f"пропущено {skipped}, с ошибкой {failed}."
         )
         print("Режим dry-run: попытка не создавалась и ничего не отправлено.")
+        show_summary()
         return
 
     answered_total = sum(
@@ -3672,6 +3832,7 @@ def run_auto(
             "Чтобы не завершать ЦДЗ частично, попытка оставлена открытой."
         )
         if complete_mode != "yes":
+            show_summary()
             return
         print("Завершение включено явно через --complete yes.")
 
@@ -3690,6 +3851,7 @@ def run_auto(
                 "Открыть ЦДЗ: "
                 f"{UCHEBNIK_BASE}/exam/challenge/{challenge_id}"
             )
+        show_summary()
         return
 
     if not challenge_id:
@@ -3697,11 +3859,13 @@ def run_auto(
             "⚠ Неизвестен challenge_id — не могу завершить попытку. "
             "Заверши ЦДЗ вручную на сайте."
         )
+        show_summary()
         return
 
     print("\nЗавершаю попытку...")
     result = complete_attempt(session, auth, challenge_id)
     if result is None:
+        show_summary()
         return
     print("✓ Попытка завершена.")
     if result:
@@ -3712,8 +3876,10 @@ def run_auto(
     )
     print_result_summary(final_result)
 
+    verified = extract_correct_answers(final_result) if final_result else {}
+    known.update(verified)
+
     if save_answers and final_result:
-        verified = extract_correct_answers(final_result)
         if verified:
             merged = load_answer_bank(ANSWER_BANK_PATH)
             merged.update(verified)
@@ -3738,6 +3904,8 @@ def run_auto(
                 f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
                 f"(+{len(actual_wrong)})."
             )
+
+    show_summary()
 
 
 # ---------------------------------------------------------------------------
@@ -3905,6 +4073,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 def cmd_solve(args: argparse.Namespace) -> int:
     cfg = load_config()
     session = make_session(cfg.token)
+    task_numbers = parse_task_numbers(args.tasks)
 
     item: CdzItem | None = None
     challenge_id = ""
@@ -3917,6 +4086,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
     if args.attempt_file:
         save_path = resolve_attempt_path(args.attempt_file)
         meta, attempt = load_attempt_file(save_path)
+        ensure_task_numbers(task_numbers, len(all_tasks(attempt)))
         challenge_id = str(meta.get("challenge_id") or args.challenge_id or "")
         already_answered = (
             {} if args.reanswer else dict(meta.get("answers") or {})
@@ -3967,6 +4137,10 @@ def cmd_solve(args: argparse.Namespace) -> int:
                 f"попыток уже: {info.get('number_of_attempt', '?')}; "
                 f"последняя попытка: {info.get('last_attempt_id') or '—'}"
             )
+            if info.get("task_total_count"):
+                ensure_task_numbers(
+                    task_numbers, int(info["task_total_count"])
+                )
 
         print("Начинаю новую попытку...")
         attempt = start_attempt(session, auth, challenge_id, player)
@@ -3986,6 +4160,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
         already_answered=already_answered,
         dry_run=args.dry_run,
         complete_mode=args.complete,
+        task_numbers=task_numbers,
     )
     return 0
 
@@ -3993,6 +4168,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 def cmd_auto(args: argparse.Namespace) -> int:
     cfg = load_config()
     session = make_session(cfg.token)
+    task_numbers = parse_task_numbers(args.tasks)
 
     item: CdzItem | None = None
     challenge_id = ""
@@ -4006,6 +4182,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
     if args.attempt_file:
         save_path = resolve_attempt_path(args.attempt_file)
         meta, attempt = load_attempt_file(save_path)
+        ensure_task_numbers(task_numbers, len(all_tasks(attempt)))
         challenge_id = str(meta.get("challenge_id") or args.challenge_id or "")
         already_answered = (
             {} if args.reanswer else dict(meta.get("answers") or {})
@@ -4055,6 +4232,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
                 f"попыток уже: {info.get('number_of_attempt', '?')}; "
                 f"последняя попытка: {info.get('last_attempt_id') or '—'}"
             )
+            if info.get("task_total_count"):
+                ensure_task_numbers(
+                    task_numbers, int(info["task_total_count"])
+                )
 
     if auth is None:
         auth = authenticate_uchebnik(session, cfg)
@@ -4140,6 +4321,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         subject_hint=(
             item.subject if item else str(meta.get("subject") or "")
         ),
+        task_numbers=task_numbers,
     )
     return 0
 
@@ -4258,6 +4440,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="номер ЦДЗ из списка list",
     )
     solve_parser.add_argument(
+        "--tasks",
+        "--task-range",
+        dest="tasks",
+        help=(
+            "выполнять только задания из диапазона: 1-5, 3, 2-4,7,9-10 "
+            "(нумерация с 1)"
+        ),
+    )
+    solve_parser.add_argument(
         "--homework-id",
         type=int,
         help="homework_entry_id выбранного ЦДЗ",
@@ -4302,6 +4493,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--index",
         type=int,
         help="номер ЦДЗ из списка list",
+    )
+    auto_parser.add_argument(
+        "--tasks",
+        "--task-range",
+        dest="tasks",
+        help=(
+            "выполнять только задания из диапазона: 1-5, 3, 2-4,7,9-10 "
+            "(нумерация с 1)"
+        ),
     )
     auto_parser.add_argument(
         "--homework-id",
