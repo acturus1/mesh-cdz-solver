@@ -20,6 +20,7 @@
   python cdz.py show attempts/attempt_....json
   python cdz.py solve --attempt-file attempts/attempt_....json
   python cdz.py auto --date 2026-11-19 --index 1 --solver llm
+  python cdz.py auto --date 2026-11-19 --index 1 --duration 15 --duration-jitter 3
 
 Данные для авторизации берутся из .env:
   MESH_TOKEN      — токен дневника school.mos.ru (Bearer ...)
@@ -39,6 +40,7 @@ import argparse
 import base64
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -80,6 +82,10 @@ CONTEXT_RESULT_URL = (
 ATTEMPT_RESULT_URL = (
     f"{REST_SECURE}/challenge/{{challenge_id}}/attempt/{{attempt_id}}/result"
 )
+PREVIEW_URL = (
+    f"{REST_SECURE}/challenge/specification/{{spec_id}}/preview"
+)
+PREVIEW_MODE = "preview_olympiad"
 ANSWER_BANK_PATH = ROOT / "answers" / "task_answers.json"
 WRONG_ANSWERS_PATH = ROOT / "answers" / "wrong_answers.json"
 LIBRARY_SEARCH_URL = f"{UCHEBNIK_BASE}/search/api/v2/materials"
@@ -837,6 +843,298 @@ def fetch_attempt_result(
         "Не удалось получить результаты попытки",
         allow_forbidden=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Ответы из preview-режима платформы
+# ---------------------------------------------------------------------------
+
+
+def normalize_title(value: str) -> str:
+    """Привести название ЦДЗ к виду для точного сравнения."""
+    text = str(value or "").lower().replace("ё", "е")
+    for quote in ('"', "'", "«", "»", "“", "”", "„", "‟", "`"):
+        text = text.replace(quote, "")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.rstrip(" .")
+
+
+def _is_test_specification(item: dict[str, Any]) -> bool:
+    type_name = str(item.get("type") or item.get("alias") or "").lower()
+    compact = re.sub(r"[_-]", "", type_name)
+    return compact == "testspecification" or (
+        "test" in compact and "spec" in compact
+    )
+
+
+def find_test_specifications(
+    session: requests.Session,
+    auth: UchebnikSession,
+    title: str,
+    *,
+    subject_ids: Iterable[Any] | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Найти в библиотеке спецификации с точно таким же названием."""
+    wanted = normalize_title(title)
+    if not wanted:
+        return []
+
+    subjects = {str(value) for value in (subject_ids or [])}
+    queries = [str(title).strip()]
+    compact = re.sub(r"\s+", " ", str(title)).strip()
+    if compact and compact not in queries:
+        queries.append(compact)
+    if compact.lower().startswith("спо. "):
+        queries.append(compact[5:].strip())
+
+    found: dict[str, dict[str, Any]] = {}
+    for query in queries:
+        try:
+            data = fetch_library_materials(
+                session, auth, search=query, per_page=limit
+            )
+        except CdzError as exc:
+            print(f"⚠ Поиск в библиотеке не удался: {exc}")
+            continue
+
+        for item in data.get("data") or []:
+            if not isinstance(item, dict) or not _is_test_specification(item):
+                continue
+            name = item.get("name") or item.get("title") or ""
+            if normalize_title(name) != wanted:
+                continue
+            spec_subjects = {
+                str(value) for value in (item.get("subject_program_ids") or [])
+            }
+            if subjects and spec_subjects and not (subjects & spec_subjects):
+                continue
+            spec_id = str(item.get("id") or "")
+            if spec_id:
+                found[spec_id] = item
+        if found:
+            break
+
+    def rank(item: dict[str, Any]) -> tuple[int, int, str]:
+        tags = {
+            str(tag.get("name") or "").lower()
+            for tag in (item.get("tags") or [])
+            if isinstance(tag, dict)
+        }
+        spec_subjects = {
+            str(value) for value in (item.get("subject_program_ids") or [])
+        }
+        subject_rank = 0 if subjects and (subjects & spec_subjects) else 1
+        tag_rank = 0 if "цдз" in tags else 1
+        return (subject_rank, tag_rank, str(item.get("id") or ""))
+
+    return sorted(found.values(), key=rank)
+
+
+def create_preview_challenge(
+    session: requests.Session,
+    auth: UchebnikSession,
+    spec_id: Any,
+) -> str | None:
+    """Создать preview-чемпионат по спецификации и вернуть его id."""
+    resp = session.get(
+        PREVIEW_URL.format(spec_id=spec_id),
+        headers=test_headers(auth),
+        params={"mode": PREVIEW_MODE},
+        timeout=60,
+        allow_redirects=False,
+    )
+    if resp.status_code not in (301, 302, 303, 307, 308):
+        print(
+            f"⚠ Preview спецификации {spec_id}: HTTP {resp.status_code}"
+        )
+        return None
+
+    location = urllib.parse.urljoin(
+        UCHEBNIK_BASE, resp.headers.get("Location") or ""
+    )
+    match = re.search(r"/exam/challenge/(\d+)", location)
+    if not match:
+        print(
+            f"⚠ Preview спецификации {spec_id} вернул неожиданный адрес: "
+            f"{location[:200]}"
+        )
+        return None
+    return match.group(1)
+
+
+def start_preview_attempt(
+    session: requests.Session,
+    auth: UchebnikSession,
+    preview_id: str,
+) -> dict[str, Any]:
+    """Запустить preview-попытку без данных лаунчера."""
+    player = {
+        "actor": "",
+        "registration": "",
+        "activityId": f"{UCHEBNIK_BASE}/exam/challenge/{preview_id}",
+        "context": "",
+    }
+    return start_attempt(session, auth, preview_id, player)
+
+
+def extract_preview_answers(
+    result: dict[str, Any] | None,
+    tasks_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Достать correct_answer из результата preview-попытки."""
+    if not result:
+        return {}
+
+    answers: dict[str, dict[str, Any]] = {}
+    for group in result.get("results") or []:
+        for task in group.get("challenge_tasks") or []:
+            task_id = str(task.get("id") or "")
+            real_task = tasks_by_id.get(task_id)
+            if not real_task:
+                continue
+
+            feedback = task.get("answer_feedback") or {}
+            correct = feedback.get("correct_answer")
+            if not isinstance(correct, dict) or not correct:
+                continue
+
+            payload = dict(correct)
+            payload.setdefault("@answer_type", answer_type(real_task))
+            ok, reason = validate_answer_payload(real_task, payload)
+            if not ok:
+                print(
+                    f"⚠ Preview-ответ для задания {task_id} не подходит: "
+                    f"{reason}."
+                )
+                continue
+            answers[task_id] = payload
+    return answers
+
+
+def fetch_platform_answers(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+    tasks: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    title: str = "",
+    fallback_title: str = "",
+    subject_ids: Iterable[Any] | None = None,
+    max_specs: int = 5,
+) -> dict[str, dict[str, Any]]:
+    """Найти ответы через preview-режим спецификации из библиотеки.
+
+    Возвращает пустой словарь, если спецификация не найдена, не совпала
+    по набору заданий или preview не отдал правильные ответы.
+    """
+    tasks_by_id = {
+        str(task.get("id")): task for _group, task in tasks
+    }
+    if not tasks_by_id:
+        return {}
+
+    subjects = {str(value) for value in (subject_ids or [])}
+    resolved_title = str(title or "").strip()
+    if not resolved_title and challenge_id:
+        info = get_challenge_info(session, auth, challenge_id) or {}
+        resolved_title = str(info.get("title") or "").strip()
+        if not subjects:
+            subjects = {
+                str(value) for value in (info.get("subject_ids") or [])
+            }
+    if not resolved_title:
+        print("⚠ Не знаю название ЦДЗ — поиск в библиотеке пропущен.")
+        return {}
+
+    titles = [resolved_title]
+    if (
+        fallback_title
+        and normalize_title(fallback_title) != normalize_title(resolved_title)
+    ):
+        titles.append(fallback_title)
+
+    candidates: list[dict[str, Any]] = []
+    for search_title in titles:
+        print(f"\nИщу ЦДЗ в библиотеке: {search_title!r}")
+        candidates = find_test_specifications(
+            session,
+            auth,
+            search_title,
+            subject_ids=subjects,
+        )
+        if not candidates and subjects:
+            print(
+                "⚠ С подходящим предметом спецификаций нет — "
+                "пробую искать только по названию."
+            )
+            candidates = find_test_specifications(
+                session, auth, search_title
+            )
+        if candidates:
+            resolved_title = search_title
+            break
+
+    if not candidates:
+        print("⚠ Точного совпадения названия в библиотеке не найдено.")
+        return {}
+
+    print(f"Найдено спецификаций: {len(candidates)}.")
+    real_ids = set(tasks_by_id)
+    for candidate in candidates[:max_specs]:
+        spec_id = str(candidate.get("id") or "")
+        if not spec_id:
+            continue
+        name = candidate.get("name") or candidate.get("title") or ""
+        print(f"\n→ Проверяю спецификацию {spec_id}: {name}")
+
+        preview_id = create_preview_challenge(session, auth, spec_id)
+        if not preview_id:
+            continue
+
+        try:
+            preview_attempt = start_preview_attempt(
+                session, auth, preview_id
+            )
+        except CdzError as exc:
+            print(f"⚠ Не удалось запустить preview: {exc}")
+            continue
+
+        preview_tasks = all_tasks(preview_attempt)
+        preview_ids = {
+            str(task.get("id")) for _group, task in preview_tasks
+        }
+        complete_attempt(session, auth, preview_id)
+
+        if preview_ids != real_ids:
+            missing = len(real_ids - preview_ids)
+            extra = len(preview_ids - real_ids)
+            print(
+                "⚠ Набор заданий не совпал: "
+                f"нет {missing}, лишних {extra} — пропускаю."
+            )
+            continue
+
+        result = fetch_attempt_result(
+            session,
+            auth,
+            preview_id,
+            preview_attempt.get("challenge_attempt_id")
+            or preview_attempt.get("id"),
+        )
+        answers = extract_preview_answers(result, tasks_by_id)
+        if not answers:
+            print("⚠ Preview не отдал правильные ответы — пропускаю.")
+            continue
+
+        print(
+            f"✓ Спецификация {spec_id} совпала: "
+            f"ответов {len(answers)} из {len(real_ids)}."
+        )
+        return answers
+
+    print("⚠ Подходящая спецификация с теми же заданиями не найдена.")
+    return {}
 
 
 def _is_task_correct(task: dict[str, Any]) -> bool:
@@ -2227,6 +2525,365 @@ def build_llm_prompt(
     return "\n\n".join(parts)
 
 
+def _external_option_line(option: dict[str, Any], index: int) -> str:
+    text = str(option.get("text") or "").strip()
+    content = option_content(option)
+    if content and content != text:
+        text = (text + " " + content).strip()
+    return f"{index}. id={option.get('id')} — {text or '(без текста)'}"
+
+
+def _external_options_block(task: dict[str, Any]) -> str:
+    task_type = answer_type(task)
+    options = (task.get("answer") or {}).get("options") or []
+    if not options:
+        return ""
+
+    if task_type == "answer/match":
+        sources = typed_options(task, "match/source")
+        targets = typed_options(task, "match/target")
+        if sources and targets:
+            lines = ["Источники (слева):"]
+            for index, option in enumerate(sources, start=1):
+                lines.append(_external_option_line(option, index))
+            lines.append("Цели (справа):")
+            for index, option in enumerate(targets, start=1):
+                lines.append(_external_option_line(option, index))
+            return "\n".join(lines)
+
+    if task_type == "answer/groups":
+        groups = typed_options(task, "group")
+        group_ids = {str(group.get("id")) for group in groups}
+        items = [
+            option
+            for option in options
+            if str(option.get("id")) not in group_ids
+        ]
+        if groups and items:
+            lines = ["Группы:"]
+            for index, option in enumerate(groups, start=1):
+                lines.append(_external_option_line(option, index))
+            lines.append("Элементы:")
+            for index, option in enumerate(items, start=1):
+                lines.append(_external_option_line(option, index))
+            return "\n".join(lines)
+
+    lines = ["Варианты ответа:"]
+    for index, option in enumerate(options, start=1):
+        lines.append(_external_option_line(option, index))
+    return "\n".join(lines)
+
+
+def external_answer_schema(task_type: str) -> str:
+    schemas = {
+        "answer/single": (
+            '{"@answer_type": "answer/single", "id": "<id варианта>"}'
+        ),
+        "answer/multiple": (
+            '{"@answer_type": "answer/multiple", '
+            '"ids": ["<id варианта>", "..."]}'
+        ),
+        "answer/number": (
+            '{"@answer_type": "answer/number", "number": [<число>]}'
+        ),
+        "answer/number/interval": (
+            '{"@answer_type": "answer/number/interval", '
+            '"number": "<число или интервал>"}'
+        ),
+        "answer/string": (
+            '{"@answer_type": "answer/string", "string": ["<текст>"]}'
+        ),
+        "answer/string/multiple": (
+            '{"@answer_type": "answer/string/multiple", "answers": '
+            '[{"strings": ["<текст>", "..."]}]}'
+        ),
+        "answer/order": (
+            '{"@answer_type": "answer/order", '
+            '"ids_order": ["<id варианта>", "..."]}'
+        ),
+        "answer/match": (
+            '{"@answer_type": "answer/match", "match": '
+            '{"<id источника>": ["<id цели>", "..."]}}'
+        ),
+        "answer/groups": (
+            '{"@answer_type": "answer/groups", "groups": '
+            '[{"group_id": "<id группы>", '
+            '"options_ids": ["<id элемента>", "..."]}]}'
+        ),
+    }
+    return schemas.get(
+        task_type, '{"@answer_type": "<тип>", "...": "..."}'
+    )
+
+
+def build_external_prompt(
+    tasks: list[dict[str, Any]],
+    *,
+    subject: str = "",
+    title: str = "",
+    wrong_answers: dict[str, list[dict[str, Any]]] | None = None,
+) -> str:
+    """Собрать промт для внешней нейросети с точным форматом ответов."""
+    lines = [
+        "Реши задания школьного теста.",
+        "Верни ТОЛЬКО один JSON-объект без markdown, комментариев и "
+        "текста вокруг.",
+        "Ключи — числовые id заданий. Значения — ответы по указанной схеме.",
+        "Не меняй id вариантов и не придумывай новые id.",
+        "Если задание невозможно решить — поставь null.",
+        "",
+    ]
+    if subject:
+        lines.append(f"Предмет: {subject}")
+    if title:
+        lines.append(f"Тест: {title}")
+    lines.append("")
+
+    for task in tasks:
+        task_id = str(task.get("id"))
+        task_type = answer_type(task)
+        lines.append(f"### Задание {task_id}")
+        lines.append(f"Тип ответа: {task_type}")
+        lines.append("Условие:")
+        lines.append(format_question(task))
+
+        options_block = _external_options_block(task)
+        if options_block:
+            lines.append(options_block)
+
+        image_urls: list[str] = []
+        _collect_image_urls(task.get("question_elements") or [], image_urls)
+        if image_urls:
+            lines.append("Изображения (URL):")
+            for url in image_urls[:6]:
+                lines.append(
+                    urllib.parse.urljoin(UCHEBNIK_BASE + "/", url)
+                )
+
+        records = (wrong_answers or {}).get(task_id) or []
+        wrong_lines: list[str] = []
+        for record in records:
+            answer = record.get("answer") if isinstance(record, dict) else None
+            if isinstance(answer, dict) and answer:
+                wrong_lines.append(
+                    "- " + render_answer_payload(task, answer)
+                )
+        if wrong_lines:
+            lines.append(
+                "Эти ответы уже были отправлены и оказались неверными. "
+                "Не повторяй их:"
+            )
+            lines.extend(wrong_lines)
+
+        lines.append("Схема ответа:")
+        lines.append(external_answer_schema(task_type))
+        lines.append("")
+
+    lines.append(
+        "Итог: один JSON-объект вида "
+        '{"<id задания>": <ответ>, ...}. Никакого текста кроме JSON.'
+    )
+    return "\n".join(lines)
+
+
+def save_external_prompt(text: str, challenge_id: str) -> Path:
+    directory = ROOT / "answers"
+    directory.mkdir(parents=True, exist_ok=True)
+    suffix = safe_filename(str(challenge_id or "cdz"), limit=30)
+    path = directory / f"external_prompt_{suffix}.txt"
+    path.write_text(text + "\n", encoding="utf-8")
+    return path
+
+
+def _extract_json_mapping(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    decoder = json.JSONDecoder()
+    found: list[dict[str, Any]] = []
+    for index, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        try:
+            value, _end = decoder.raw_decode(cleaned[index:])
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            found.append(value)
+
+    if not found:
+        raise ValueError("JSON-объект не найден.")
+
+    for value in reversed(found):
+        if isinstance(value.get("answers"), dict):
+            return value
+
+    task_like = [
+        value
+        for value in found
+        if value and all(str(key).isdigit() for key in value)
+    ]
+    if task_like:
+        merged: dict[str, Any] = {}
+        for value in task_like:
+            merged.update(value)
+        return merged
+    return found[-1]
+
+
+def parse_external_answers(
+    raw: str,
+    tasks_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Разобрать и проверить JSON, полученный от внешней нейросети."""
+    raw = raw.strip()
+    if not raw:
+        return {}
+
+    candidate = Path(raw).expanduser()
+    if not raw.startswith("{") and candidate.exists():
+        text = candidate.read_text(encoding="utf-8")
+    else:
+        text = raw
+
+    data = _extract_json_mapping(text)
+    if isinstance(data.get("answers"), dict):
+        data = data["answers"]
+
+    answers: dict[str, dict[str, Any]] = {}
+    for key, value in data.items():
+        task_id = str(key)
+        task = tasks_by_id.get(task_id)
+        if not task or value is None:
+            continue
+
+        if isinstance(value, dict):
+            if (
+                "@answer_type" not in value
+                and isinstance(value.get("answer"), dict)
+            ):
+                value = value["answer"]
+            payload = dict(value)
+            payload.setdefault("@answer_type", answer_type(task))
+        elif isinstance(value, list):
+            if answer_type(task) == "answer/number":
+                raw_value = ";".join(str(item) for item in value)
+            else:
+                raw_value = " ".join(str(item) for item in value)
+            payload = build_answer(task, raw_value)
+        else:
+            payload = build_answer(task, str(value))
+
+        if not payload:
+            continue
+        ok, reason = validate_answer_payload(task, payload)
+        if not ok:
+            print(f"⚠ Задание {task_id}: {reason} — ответ пропущен.")
+            continue
+        answers[task_id] = payload
+    return answers
+
+
+def ask_external_answers(
+    tasks: list[dict[str, Any]],
+    *,
+    challenge_id: str,
+    subject: str = "",
+    title: str = "",
+    wrong_answers: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Показать промт, принять JSON от пользователя и проверить ответы."""
+    prompt = build_external_prompt(
+        tasks,
+        subject=subject,
+        title=title,
+        wrong_answers=wrong_answers,
+    )
+    path = save_external_prompt(prompt, challenge_id)
+    print(f"\nПромт для внешней нейросети сохранён: {path.relative_to(ROOT)}")
+
+    if not sys.stdin.isatty():
+        print(
+            "Нет интерактивной консоли: получи ответ нейросети, сохрани "
+            "его в JSON и запусти снова с --answers <файл>."
+        )
+        return {}
+
+    print("\n" + "=" * 80)
+    print(prompt)
+    print("=" * 80)
+    print(
+        "Вставь JSON-ответ одной строкой или укажи путь к файлу. "
+        "Enter — пропустить."
+    )
+    try:
+        raw = input("Ответ: ").strip()
+    except EOFError:
+        print("\nНет ввода — ответы не загружены.")
+        return {}
+    if not raw:
+        return {}
+    try:
+        answers = parse_external_answers(raw, {
+            str(task.get("id")): task for task in tasks
+        })
+    except (OSError, ValueError) as exc:
+        print(f"⚠ Не удалось разобрать ответ: {exc}")
+        return {}
+    print(f"✓ Принято ответов: {len(answers)} из {len(tasks)}.")
+    return answers
+
+
+def choose_unknown_action(
+    *,
+    on_unknown: str,
+    llm_available: bool,
+    remaining: int,
+) -> str:
+    """Выбрать, что делать с заданиями без готового ответа."""
+    if on_unknown == "llm":
+        if not llm_available:
+            raise CdzError(
+                "Для --on-unknown llm нужна настроенная LLM "
+                "(LLM_API_KEY в .env)."
+            )
+        return "llm"
+    if on_unknown in ("prompt", "skip"):
+        return on_unknown
+
+    if not sys.stdin.isatty():
+        action = "llm" if llm_available else "prompt"
+        print(
+            f"\nНет интерактивной консоли — для {remaining} заданий "
+            f"выбираю {action}."
+        )
+        return action
+
+    print(
+        f"\nБез готового ответа осталось заданий: {remaining}."
+    )
+    while True:
+        print("Что делать с ними?")
+        if llm_available:
+            print("  1 — решить через LLM")
+        else:
+            print("  1 — LLM не настроена")
+        print("  2 — выдать промт для внешней нейросети")
+        print("  3 — пропустить и оставить попытку открытой")
+        raw = input("Выбор [1/2/3]: ").strip().lower()
+        if raw in ("1", "llm", "л"):
+            if llm_available:
+                return "llm"
+            print("LLM не настроена: добавь LLM_API_KEY в .env.")
+            continue
+        if raw in ("2", "prompt", "п", "промт"):
+            return "prompt"
+        if raw in ("3", "skip", "s", "пропустить", ""):
+            return "skip"
+
+
 def _collect_image_urls(value: Any, urls: list[str]) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -2604,6 +3261,82 @@ def run_attempt(
             print(json.dumps(result, ensure_ascii=False, indent=2)[:2000])
 
 
+def format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours} ч {minutes} мин"
+    if minutes:
+        return f"{minutes} мин {secs} сек"
+    return f"{secs} сек"
+
+
+def attempt_started_monotonic(attempt: dict[str, Any]) -> float:
+    """Момент старта попытки в шкале time.monotonic()."""
+    started = time.monotonic()
+    raw = attempt.get("challenge_attempt_started_at")
+    if not isinstance(raw, str) or not raw:
+        return started
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        now = datetime.now(parsed.tzinfo) if parsed.tzinfo else datetime.now()
+        elapsed = max(0.0, (now - parsed).total_seconds())
+    except ValueError:
+        return started
+    return started - elapsed
+
+
+def build_pacing_schedule(
+    attempt: dict[str, Any],
+    task_count: int,
+    duration_minutes: float,
+    jitter_minutes: float,
+) -> tuple[list[float], float, float]:
+    """Распределить отправку ответов на заданное время."""
+    if duration_minutes <= 0 or task_count <= 0:
+        return [], 0.0, 0.0
+
+    base = float(duration_minutes) * 60
+    jitter = max(0.0, float(jitter_minutes)) * 60
+    if jitter:
+        total = random.uniform(max(0.0, base - jitter), base + jitter)
+    else:
+        total = base
+    if total <= 0:
+        return [], 0.0, 0.0
+
+    started = attempt_started_monotonic(attempt)
+    weights = [random.uniform(0.5, 1.5) for _ in range(task_count)]
+    scale = total / sum(weights)
+    elapsed = 0.0
+    slots: list[float] = []
+    for weight in weights:
+        elapsed += weight * scale
+        slots.append(started + elapsed)
+    return slots, started + total, total
+
+
+def wait_until(deadline: float, label: str = "") -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    if label:
+        print(f"⏳ {label}: {format_duration(remaining)}.")
+    last_report = time.monotonic()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 30.0))
+        now = time.monotonic()
+        if now - last_report >= 60:
+            left = deadline - now
+            if left > 0:
+                print(f"   осталось {format_duration(left)}.")
+            last_report = now
+
+
 def run_auto(
     session: requests.Session,
     auth: UchebnikSession,
@@ -2623,6 +3356,12 @@ def run_auto(
     llm: LlmConfig | None = None,
     min_confidence: float = 0.6,
     debug_llm: bool = False,
+    on_unknown: str = "ask",
+    platform: bool = True,
+    duration_minutes: float = 0.0,
+    duration_jitter_minutes: float = 0.0,
+    title_hint: str = "",
+    subject_hint: str = "",
 ) -> None:
     already_answered = {
         str(key): value for key, value in (already_answered or {}).items()
@@ -2674,7 +3413,7 @@ def run_auto(
     wrong_known = load_wrong_answers(WRONG_ANSWERS_PATH)
     for task_id, record in source_wrong.items():
         merge_wrong_answer(wrong_known, task_id, record)
-    if save_answers and source_wrong:
+    if save_answers and source_wrong and not dry_run:
         save_wrong_answers(WRONG_ANSWERS_PATH, wrong_known)
         print(
             "История ошибок обновлена: "
@@ -2722,6 +3461,56 @@ def run_auto(
     if not tasks:
         raise CdzError("В попытке нет заданий.")
 
+    pending_tasks = [
+        task
+        for _group, task in tasks
+        if str(task.get("id")) not in already_answered
+    ]
+
+    subject = subject_hint or (item.subject if item else "")
+    title = title_hint or (item.title if item else "")
+
+    challenge_info: dict[str, Any] = {}
+    if challenge_id and not ignore_known and pending_tasks:
+        missing_before_platform = [
+            task
+            for task in pending_tasks
+            if str(task.get("id")) not in known
+        ]
+        if missing_before_platform:
+            challenge_info = (
+                get_challenge_info(session, auth, challenge_id) or {}
+            )
+            if not title:
+                title = str(challenge_info.get("title") or "")
+            if platform:
+                platform_answers = fetch_platform_answers(
+                    session,
+                    auth,
+                    challenge_id,
+                    tasks,
+                    title=title,
+                    fallback_title=str(challenge_info.get("title") or ""),
+                    subject_ids=challenge_info.get("subject_ids") or [],
+                )
+                if platform_answers:
+                    known.update(platform_answers)
+                    if save_answers and not dry_run:
+                        bank = load_answer_bank(ANSWER_BANK_PATH)
+                        added = sum(
+                            1
+                            for key, value in platform_answers.items()
+                            if bank.get(key) != value
+                        )
+                        if added:
+                            bank.update(platform_answers)
+                            save_answer_bank(ANSWER_BANK_PATH, bank)
+                            print(
+                                "Банк ответов обновлён ответами платформы: "
+                                f"{ANSWER_BANK_PATH.relative_to(ROOT)} "
+                                f"(+{added})."
+                            )
+
     task_ids = [str(task.get("id")) for _group, task in tasks]
     known_count = sum(1 for task_id in task_ids if task_id in known)
     wrong_count = sum(1 for task_id in task_ids if wrong_known.get(task_id))
@@ -2730,15 +3519,56 @@ def run_auto(
         f"\nЗаданий: {len(tasks)}; известных ответов: {known_count}; "
         f"прошлых ошибок: {wrong_count}; LLM: {llm_state}."
     )
-    if not known_count and not llm:
-        raise CdzError(
-            "Не найдено ни одного правильного ответа и LLM не включена. "
-            "Укажи --source-attempt, --answers или --solver llm."
-        )
 
     attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
-    subject = item.subject if item else ""
-    title = item.title if item else ""
+
+    unresolved_tasks = [
+        task
+        for task in pending_tasks
+        if str(task.get("id")) not in known
+    ]
+    if unresolved_tasks:
+        action = choose_unknown_action(
+            on_unknown=on_unknown,
+            llm_available=llm is not None,
+            remaining=len(unresolved_tasks),
+        )
+        if action == "prompt":
+            if challenge_id and not title:
+                challenge_info = (
+                    get_challenge_info(session, auth, challenge_id) or {}
+                )
+                title = str(challenge_info.get("title") or "")
+            external = ask_external_answers(
+                unresolved_tasks,
+                challenge_id=challenge_id,
+                subject=subject,
+                title=title,
+                wrong_answers=wrong_known,
+            )
+            if external:
+                known.update(external)
+            # Пользователь явно выбрал внешнюю нейросеть — LLM не подключаем.
+            llm = None
+        elif action == "skip":
+            llm = None
+
+    slots, _deadline, total_seconds = build_pacing_schedule(
+        attempt,
+        len(pending_tasks),
+        duration_minutes,
+        duration_jitter_minutes,
+    )
+    slot_by_task = {
+        str(task.get("id")): slot
+        for task, slot in zip(pending_tasks, slots)
+    }
+    if total_seconds and not dry_run:
+        print(
+            f"⏱ План прохождения: {format_duration(total_seconds)} "
+            f"(база {duration_minutes:g} мин, "
+            f"отклонение ±{duration_jitter_minutes:g} мин)."
+        )
 
     submitted = 0
     skipped = 0
@@ -2747,6 +3577,12 @@ def run_auto(
 
     for number, (_group, task) in enumerate(tasks, start=1):
         task_id = str(task.get("id"))
+        slot = slot_by_task.get(task_id)
+        if slot is not None and not dry_run:
+            wait_until(
+                slot,
+                f"Пауза перед заданием {number}/{len(tasks)}",
+            )
         print_task(task, number, len(tasks))
 
         if task_id in already_answered:
@@ -3260,10 +4096,19 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     if not 0.0 <= args.min_confidence <= 1.0:
         raise CdzError("--min-confidence должен быть от 0 до 1.")
+    if args.duration < 0:
+        raise CdzError("--duration не может быть отрицательным.")
+    if args.duration_jitter < 0:
+        raise CdzError("--duration-jitter не может быть отрицательным.")
 
     if args.ignore_known and llm is None:
         raise CdzError(
             "--ignore-known требует настроенной LLM: укажи --solver llm "
+            "и заполни LLM_API_KEY в .env."
+        )
+    if args.on_unknown == "llm" and llm is None:
+        raise CdzError(
+            "--on-unknown llm требует настроенной LLM: укажи --solver llm "
             "и заполни LLM_API_KEY в .env."
         )
 
@@ -3285,6 +4130,16 @@ def cmd_auto(args: argparse.Namespace) -> int:
         llm=llm,
         min_confidence=args.min_confidence,
         debug_llm=args.debug_llm,
+        on_unknown=args.on_unknown,
+        platform=not args.no_platform,
+        duration_minutes=args.duration,
+        duration_jitter_minutes=args.duration_jitter,
+        title_hint=(
+            item.title if item else str(meta.get("title") or "")
+        ),
+        subject_hint=(
+            item.subject if item else str(meta.get("subject") or "")
+        ),
     )
     return 0
 
@@ -3326,6 +4181,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cdz.py auto --date 2026-11-19 --index 1\n"
             "  python cdz.py auto --index 1 --source-attempt 423744210\n"
             "  python cdz.py auto --index 1 --solver llm\n"
+            "  python cdz.py auto --index 1 --duration 15 --duration-jitter 3\n"
+            "  python cdz.py auto --index 1 --on-unknown prompt\n"
             "  python cdz.py auto --index 1 --dry-run\n"
             "  python cdz.py llm-check\n"
             "  python cdz.py show attempts/attempt_....json\n"
@@ -3542,6 +4399,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--debug-llm",
         action="store_true",
         help="показывать сырые запросы и ответы LLM",
+    )
+    auto_parser.add_argument(
+        "--on-unknown",
+        choices=("ask", "llm", "prompt", "skip"),
+        default="ask",
+        help=(
+            "что делать с заданиями без готового ответа: ask — спросить "
+            "(по умолчанию), llm — решать через LLM, prompt — выдать промт "
+            "для внешней нейросети, skip — пропустить"
+        ),
+    )
+    auto_parser.add_argument(
+        "--no-platform",
+        dest="no_platform",
+        action="store_true",
+        help="не искать ответы через preview-режим библиотеки МЭШ",
+    )
+    auto_parser.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help=(
+            "желаемое время решения ЦДЗ в минутах (0 — без пауз, "
+            "по умолчанию 0)"
+        ),
+    )
+    auto_parser.add_argument(
+        "--duration-jitter",
+        type=float,
+        default=0.0,
+        help=(
+            "случайное отклонение времени решения ± в минутах "
+            "(по умолчанию 0)"
+        ),
     )
     auto_parser.set_defaults(func=cmd_auto)
 
