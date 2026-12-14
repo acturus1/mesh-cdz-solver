@@ -12,8 +12,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QDate, QThread, QUrl, Qt, Signal
-from PySide6.QtGui import QDesktopServices, QFont, QTextCursor
+from PySide6.QtCore import QDate, QThread, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -122,13 +122,15 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ЦДЗ МЭШ — помощник")
-        self.resize(1320, 920)
+        self.resize(1400, 920)
 
         self.cfg: cdz.Config | None = None
         self.session: Any = None
         self.auth: cdz.UchebnikSession | None = None
         self.items: list[cdz.CdzItem] = []
         self.selected_item: cdz.CdzItem | None = None
+        self.progress_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+        self.pending_progress = False
         self.item: cdz.CdzItem | None = None
         self.player: dict[str, Any] | None = None
         self.challenge_id = ""
@@ -200,9 +202,9 @@ class MainWindow(QMainWindow):
         period_layout.addWidget(self.show_list_btn)
         left_layout.addWidget(period_group)
 
-        self.cdz_table = QTableWidget(0, 4)
+        self.cdz_table = QTableWidget(0, 7)
         self.cdz_table.setHorizontalHeaderLabels(
-            ["№", "Дата", "Предмет", "ЦДЗ"]
+            ["№", "Дата", "Предмет", "ЦДЗ", "Попытки", "Баллы", "Статус"]
         )
         self.cdz_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -217,14 +219,26 @@ class MainWindow(QMainWindow):
         header = self.cdz_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        self.cdz_table.setColumnWidth(2, 170)
+        self.cdz_table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.cdz_table.itemSelectionChanged.connect(self.on_cdz_selected)
         left_layout.addWidget(self.cdz_table, 1)
 
         self.selected_label = QLabel("ЦДЗ не выбрано")
         self.selected_label.setWordWrap(True)
         left_layout.addWidget(self.selected_label)
+
+        self.selected_progress_label = QLabel("")
+        self.selected_progress_label.setWordWrap(True)
+        self.selected_progress_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        left_layout.addWidget(self.selected_progress_label)
 
         left_buttons = QHBoxLayout()
         self.start_attempt_btn = QPushButton("Начать попытку")
@@ -233,6 +247,9 @@ class MainWindow(QMainWindow):
         self.open_attempt_btn = QPushButton("Открыть попытку…")
         self.open_attempt_btn.clicked.connect(self.on_open_attempt_file)
         left_buttons.addWidget(self.open_attempt_btn)
+        self.refresh_progress_btn = QPushButton("Обновить баллы")
+        self.refresh_progress_btn.clicked.connect(self.on_load_progress)
+        left_buttons.addWidget(self.refresh_progress_btn)
         left_layout.addLayout(left_buttons)
 
         top_splitter.addWidget(left_widget)
@@ -381,8 +398,9 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(self.manual_group, 1)
         top_splitter.addWidget(right_widget)
-        top_splitter.setStretchFactor(0, 1)
-        top_splitter.setStretchFactor(1, 1)
+        top_splitter.setStretchFactor(0, 3)
+        top_splitter.setStretchFactor(1, 2)
+        top_splitter.setSizes([780, 520])
 
         # --- Нижние вкладки ---
         self.output_tabs = QTabWidget()
@@ -480,6 +498,7 @@ class MainWindow(QMainWindow):
         self.show_list_btn.setEnabled(not busy)
         self.check_token_btn.setEnabled(not busy)
         self.open_attempt_btn.setEnabled(not busy)
+        self.refresh_progress_btn.setEnabled(not busy and bool(self.items))
         self.start_attempt_btn.setEnabled(not busy and has_selected)
         self.auto_group.setEnabled(not busy and has_attempt)
         self.manual_group.setEnabled(not busy and has_attempt)
@@ -512,6 +531,9 @@ class MainWindow(QMainWindow):
     def _on_job_finished(self) -> None:
         self.worker = None
         self._set_busy(False)
+        if self.pending_progress:
+            self.pending_progress = False
+            QTimer.singleShot(0, self.on_load_progress)
 
     def _on_job_failed(self, message: str, tb: str) -> None:
         cdz.logger.error("GUI: ошибка выполнения\n%s", tb)
@@ -595,14 +617,194 @@ class MainWindow(QMainWindow):
             cfg, session, items = result
             self.cfg = cfg
             self.session = session
+            self.auth = None
             self._refresh_token_status()
             self.items = items
+            self.progress_by_key.clear()
             self._fill_cdz_table()
+            self.pending_progress = bool(items)
+            if items:
+                self._append_log(
+                    f"Найдено ЦДЗ: {len(items)}. "
+                    "Загружаю количество попыток и баллы…\n"
+                )
             self.statusBar().showMessage(f"Найдено ЦДЗ: {len(items)}")
 
         self._run_job(
             f"Загрузка ЦДЗ за {date_from} — {date_to}…", job, done
         )
+
+    @staticmethod
+    def _item_key(item: cdz.CdzItem) -> tuple[int, str]:
+        return (int(item.homework_entry_id), str(item.material_uuid))
+
+    def _progress_for(self, item: cdz.CdzItem) -> dict[str, Any] | None:
+        return self.progress_by_key.get(self._item_key(item))
+
+    @staticmethod
+    def _attempts_label(summary: dict[str, Any] | None) -> str:
+        if summary is None:
+            return "…"
+        if summary.get("status") == "error":
+            return "?"
+        used = summary.get("attempts_used")
+        maximum = summary.get("attempts_max")
+        if used is None:
+            return "?"
+        return f"{used}/{maximum}" if maximum else str(used)
+
+    @staticmethod
+    def _score_label(summary: dict[str, Any] | None) -> str:
+        if summary is None:
+            return "…"
+        if summary.get("status") == "error":
+            return "?"
+        got = summary.get("best_got")
+        maximum = summary.get("best_max")
+        if got is None or maximum is None or maximum <= 0:
+            return "—"
+        return f"{got}/{maximum}"
+
+    @staticmethod
+    def _status_label(summary: dict[str, Any] | None) -> str:
+        if summary is None:
+            return "…"
+        if summary.get("status") == "error":
+            return "? ошибка"
+        status = summary.get("status")
+        if status == "completed":
+            return "✓ выполнено"
+        if status == "open":
+            return "● открыта"
+        if status == "none":
+            return "— нет попыток"
+        return str(summary.get("status_text") or "?")
+
+    @staticmethod
+    def _status_color(summary: dict[str, Any] | None) -> str:
+        if summary is None:
+            return "#777777"
+        if summary.get("status") == "error":
+            return "#b3261e"
+        if summary.get("status") == "completed":
+            return "#1b7f3a"
+        if summary.get("status") == "open":
+            return "#b26a00"
+        return "#666666"
+
+    @staticmethod
+    def _format_attempt_time(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "—"
+        return text.replace("T", " ")[:16]
+
+    def _progress_tooltip(self, summary: dict[str, Any] | None) -> str:
+        if summary is None:
+            return "Попытки и баллы ещё не загружены."
+        if summary.get("status") == "error":
+            return "Не удалось получить прогресс:\n" + str(
+                summary.get("error") or "неизвестная ошибка"
+            )
+
+        lines: list[str] = []
+        used = summary.get("attempts_used")
+        maximum = summary.get("attempts_max")
+        if used is not None:
+            lines.append(
+                f"Попыток: {used}"
+                + (f" из {maximum}" if maximum else "")
+            )
+        completed = summary.get("completed_count") or 0
+        open_count = summary.get("open_count") or 0
+        if completed or open_count:
+            lines.append(
+                f"Завершено: {completed}; открыто: {open_count}"
+            )
+
+        attempts = summary.get("attempts") or []
+        if attempts:
+            lines.append("")
+            for attempt in attempts:
+                number = attempt.get("attempt_num") or "?"
+                got = attempt.get("got_score")
+                maximum_score = attempt.get("max_score")
+                if attempt.get("complete_attempt"):
+                    score = (
+                        f"{got}/{maximum_score}"
+                        if got is not None and maximum_score is not None
+                        else "баллы неизвестны"
+                    )
+                    lines.append(
+                        f"№{number}: {score}, завершена "
+                        + self._format_attempt_time(
+                            attempt.get("complete_attempt")
+                        )
+                    )
+                else:
+                    lines.append(
+                        f"№{number}: открыта с "
+                        + self._format_attempt_time(
+                            attempt.get("start_attempt")
+                        )
+                    )
+        else:
+            lines.append("Попыток пока нет.")
+        return "\n".join(lines)
+
+    def _selected_progress_text(
+        self, summary: dict[str, Any] | None
+    ) -> str:
+        if summary is None:
+            return "Попытки и баллы: загружаются…"
+        if summary.get("status") == "error":
+            return "Попытки и баллы: не удалось загрузить"
+        parts = [
+            f"Попытки: {self._attempts_label(summary)}",
+            f"Лучший балл: {self._score_label(summary)}",
+            f"Статус: {summary.get('status_text') or '—'}",
+        ]
+        last_got = summary.get("last_got")
+        last_max = summary.get("last_max")
+        if last_got is not None and last_max is not None:
+            parts.append(f"Последняя: {last_got}/{last_max}")
+        return " · ".join(parts)
+
+    def _update_selected_progress(self) -> None:
+        if self.selected_item is None:
+            self.selected_progress_label.clear()
+            self.selected_progress_label.setToolTip("")
+            return
+        summary = self._progress_for(self.selected_item)
+        self.selected_progress_label.setText(
+            self._selected_progress_text(summary)
+        )
+        self.selected_progress_label.setToolTip(
+            self._progress_tooltip(summary)
+        )
+
+    def _set_progress_row(self, row: int, item: cdz.CdzItem) -> None:
+        summary = self._progress_for(item)
+        values = [
+            self._attempts_label(summary),
+            self._score_label(summary),
+            self._status_label(summary),
+        ]
+        tooltip = self._progress_tooltip(summary)
+        for col, value in enumerate(values, start=4):
+            cell = self.cdz_table.item(row, col)
+            if cell is None:
+                cell = readonly_item(value)
+                self.cdz_table.setItem(row, col, cell)
+            else:
+                cell.setText(value)
+            cell.setToolTip(tooltip)
+            if col == 6:
+                cell.setForeground(QColor(self._status_color(summary)))
+        for col in range(4):
+            cell = self.cdz_table.item(row, col)
+            if cell is not None:
+                cell.setToolTip(tooltip)
 
     def _fill_cdz_table(self) -> None:
         self.cdz_table.blockSignals(True)
@@ -619,10 +821,20 @@ class MainWindow(QMainWindow):
                 if col == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, item)
                 self.cdz_table.setItem(row, col, cell)
+            self._set_progress_row(row, item)
         self.cdz_table.blockSignals(False)
+        self.cdz_table.clearSelection()
         self.selected_item = None
         self.selected_label.setText("ЦДЗ не выбрано")
+        self.selected_progress_label.clear()
+        self.selected_progress_label.setToolTip("")
         self._update_controls()
+
+    def _update_progress_cells(self) -> None:
+        for row, item in enumerate(self.items):
+            if row < self.cdz_table.rowCount():
+                self._set_progress_row(row, item)
+        self._update_selected_progress()
 
     def on_cdz_selected(self) -> None:
         row = self.cdz_table.currentRow()
@@ -638,7 +850,60 @@ class MainWindow(QMainWindow):
                     f"{item.subject} — {item.title} "
                     f"({item.event_date})"
                 )
+        self._update_selected_progress()
         self._update_controls()
+
+    def on_load_progress(self) -> None:
+        if not self.items:
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        items = list(self.items)
+
+        def job() -> tuple[Any, ...]:
+            cfg, session, auth = self._prepare_session_auth()
+            results: dict[tuple[int, str], dict[str, Any]] = {}
+            for number, item in enumerate(items, start=1):
+                key = self._item_key(item)
+                print(
+                    f"[{number}/{len(items)}] "
+                    f"{item.subject}: {item.title}"
+                )
+                try:
+                    summary = cdz.fetch_cdz_progress(
+                        session, cfg, auth, item
+                    )
+                except Exception as exc:  # noqa: BLE001 - по одному ЦДЗ
+                    summary = {
+                        "status": "error",
+                        "error": str(exc),
+                        "attempts": [],
+                    }
+                    print(f"  ⚠ {exc}")
+                results[key] = summary
+            return cfg, session, auth, results
+
+        def done(result: tuple[Any, ...]) -> None:
+            cfg, session, auth, results = result
+            self.cfg = cfg
+            self.session = session
+            self.auth = auth
+            self._refresh_token_status()
+            self.progress_by_key.update(results)
+            self._update_progress_cells()
+            loaded = sum(
+                1
+                for summary in results.values()
+                if summary.get("status") != "error"
+            )
+            errors = len(results) - loaded
+            message = f"Обновлены баллы: {loaded}"
+            if errors:
+                message += f"; ошибок: {errors}"
+            self._append_log(message + ".\n")
+            self.statusBar().showMessage(message)
+
+        self._run_job("Загрузка попыток и баллов…", job, done)
 
     # ------------------------------------------------------------------
     # Попытки

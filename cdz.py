@@ -1181,17 +1181,31 @@ def fetch_my_assignment(
     return assignment if isinstance(assignment, dict) else None
 
 
-def fetch_my_attempts(
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_my_attempts_overview(
     session: requests.Session,
     auth: UchebnikSession,
     challenge_id: str,
-) -> tuple[list[dict[str, Any]], int | None]:
+) -> dict[str, Any]:
+    """Получить попытки и лимиты ЦДЗ без создания новой попытки."""
+    empty: dict[str, Any] = {
+        "attempts": [],
+        "context_id": None,
+        "used_amount_attempt": None,
+        "max_amount_attempt": None,
+    }
     assignment = fetch_my_assignment(session, auth, challenge_id)
     if not assignment:
-        return [], None
+        return empty
     context_id = assignment.get("assignment_context_id")
     if not context_id:
-        return [], None
+        return empty
 
     data = api_get_json(
         session,
@@ -1199,15 +1213,134 @@ def fetch_my_attempts(
         CONTEXT_RESULT_URL.format(context_id=context_id),
         "Не удалось получить историю попыток ЦДЗ",
     )
+    empty["context_id"] = _int_or_none(context_id)
     if not data:
-        return [], int(context_id)
+        return empty
 
     for user_result in data.get("user_results") or []:
         if str(user_result.get("assignment_context_id")) != str(context_id):
             continue
         attempts = user_result.get("attempts") or []
-        return [a for a in attempts if isinstance(a, dict)], int(context_id)
-    return [], int(context_id)
+        return {
+            "attempts": [a for a in attempts if isinstance(a, dict)],
+            "context_id": _int_or_none(context_id),
+            "used_amount_attempt": _int_or_none(
+                user_result.get("used_amount_attempt")
+            ),
+            "max_amount_attempt": _int_or_none(
+                user_result.get("max_amount_attempt")
+            ),
+        }
+    return empty
+
+
+def fetch_my_attempts(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+) -> tuple[list[dict[str, Any]], int | None]:
+    overview = fetch_my_attempts_overview(session, auth, challenge_id)
+    return overview["attempts"], overview["context_id"]
+
+
+def summarize_attempts(
+    attempts: list[dict[str, Any]],
+    *,
+    used_amount_attempt: int | None = None,
+    max_amount_attempt: int | None = None,
+) -> dict[str, Any]:
+    """Свести попытки ЦДЗ: количество, баллы и статус."""
+    completed = [a for a in attempts if a.get("complete_attempt")]
+    open_attempts = [a for a in attempts if not a.get("complete_attempt")]
+
+    scored: list[tuple[float, int, int, dict[str, Any]]] = []
+    for attempt in completed:
+        got = _int_or_none(attempt.get("got_score"))
+        maximum = _int_or_none(attempt.get("max_score"))
+        if got is None or maximum is None:
+            continue
+        ratio = got / maximum if maximum else 0.0
+        scored.append((ratio, got, maximum, attempt))
+
+    best_got: int | None = None
+    best_max: int | None = None
+    if scored:
+        _ratio, best_got, best_max, _attempt = max(
+            scored,
+            key=lambda item: (
+                item[0],
+                item[1],
+                _int_or_none(item[3].get("attempt_num")) or 0,
+            ),
+        )
+
+    last_got: int | None = None
+    last_max: int | None = None
+    last_attempt: dict[str, Any] | None = None
+    if completed:
+        last_attempt = max(
+            completed,
+            key=lambda attempt: (
+                str(attempt.get("complete_attempt") or ""),
+                _int_or_none(attempt.get("attempt_num")) or 0,
+            ),
+        )
+        last_got = _int_or_none(last_attempt.get("got_score"))
+        last_max = _int_or_none(last_attempt.get("max_score"))
+
+    used = _int_or_none(used_amount_attempt)
+    if used is None:
+        used = len(attempts)
+    else:
+        used = max(used, len(attempts))
+    max_attempts = _int_or_none(max_amount_attempt)
+    if max_attempts is not None and max_attempts <= 0:
+        max_attempts = None
+
+    if open_attempts:
+        status, status_text = "open", "открыта"
+    elif completed:
+        status, status_text = "completed", "выполнено"
+    else:
+        status, status_text = "none", "нет попыток"
+
+    return {
+        "attempts": attempts,
+        "attempts_used": used,
+        "attempts_max": max_attempts,
+        "completed_count": len(completed),
+        "open_count": len(open_attempts),
+        "best_got": best_got,
+        "best_max": best_max,
+        "last_got": last_got,
+        "last_max": last_max,
+        "last_attempt_id": (
+            last_attempt.get("attempt_id") if last_attempt else None
+        ),
+        "status": status,
+        "status_text": status_text,
+    }
+
+
+def fetch_cdz_progress(
+    session: requests.Session,
+    cfg: Config,
+    auth: UchebnikSession,
+    item: CdzItem,
+) -> dict[str, Any]:
+    """Получить прогресс ЦДЗ по попыткам, не создавая новую попытку."""
+    player = resolve_player_url(session, cfg, item)
+    challenge_id = str(player.get("challenge_id") or "")
+    if not challenge_id:
+        raise CdzError("Не удалось определить challenge_id ЦДЗ.")
+    overview = fetch_my_attempts_overview(session, auth, challenge_id)
+    summary = summarize_attempts(
+        overview["attempts"],
+        used_amount_attempt=overview["used_amount_attempt"],
+        max_amount_attempt=overview["max_amount_attempt"],
+    )
+    summary["challenge_id"] = challenge_id
+    return summary
 
 
 def fetch_attempt_result(
