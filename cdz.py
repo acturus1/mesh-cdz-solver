@@ -8,7 +8,9 @@
   * показывает задания, варианты ответа и картинки;
   * даёт ввести ответ вручную и сразу отправляет его в ЦДЗ;
   * автоматически проходит ЦДЗ по своим завершённым попыткам и банку ответов;
-  * решает новые задания через LLM (Cloudflare Workers AI и др.);
+  * ограничивает выполнение диапазоном/списком заданий (--tasks);
+  * в конце показывает первый вопрос и ответы по всем заданиям;
+  * печатает готовый промт для внешней нейросети по неизвестным заданиям;
   * по желанию завершает попытку.
 
 Примеры:
@@ -19,19 +21,14 @@
   python cdz.py solve --homework-id 360050255 --material-id 5e6dfa8a-93c6-5fec-bc80-b2919109cb59
   python cdz.py show attempts/attempt_....json
   python cdz.py solve --attempt-file attempts/attempt_....json
-  python cdz.py auto --date 2026-11-19 --index 1 --solver llm
+  python cdz.py auto --date 2026-11-19 --index 1 --tasks 2-4,7 --text-answers
   python cdz.py auto --date 2026-11-19 --index 1 --duration 15 --duration-jitter 3
 
 Данные для авторизации берутся из .env:
-  MESH_TOKEN      — токен дневника school.mos.ru (Bearer ...)
-  PROFILE_ID      — id профиля ученика (число)
-  PERSON_ID       — guid ученика (необязательно, можно достать из токена)
-  LLM_API_KEY     — API-токен LLM (необязательно)
-  LLM_ACCOUNT_ID  — id аккаунта Cloudflare Workers AI (необязательно)
-  LLM_BASE_URL    — OpenAI-совместимый endpoint LLM
-  LLM_MODEL       — модель LLM (по умолчанию Qwen3.8 27B в Cloudflare)
-  LLM_MAX_TOKENS  — лимит токенов ответа (для reasoning-моделей 6000+)
-  LLM_IMAGES      — 0, чтобы не отправлять изображения (для текстовых моделей)
+  MESH_TOKEN          — токен school.mos.ru (cookie aupd_token)
+  MESH_REFRESH_TOKEN  — refresh-token для автообновления (необязательно)
+  PROFILE_ID          — id профиля ученика (необязательно, берётся из токена)
+  PERSON_ID           — guid ученика (необязательно, берётся из токена)
 """
 
 from __future__ import annotations
@@ -39,6 +36,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import os
 import random
 import re
@@ -49,6 +47,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -56,10 +55,23 @@ import requests
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
-load_dotenv(ROOT / ".env")
+ENV_PATH = ROOT / ".env"
+load_dotenv(ENV_PATH)
 
 DIARY_BASE = "https://school.mos.ru"
 UCHEBNIK_BASE = "https://uchebnik.mos.ru"
+MESH_REFRESH_URL = f"{DIARY_BASE}/v3/token/refresh"
+MESH_REFRESH_LINK = (
+    "https://school.mos.ru/?backUrl="
+    "https%3A%2F%2Fschool.mos.ru%2Fv2%2Ftoken%2Frefresh"
+    "%3FroleId%3D1%26subsystem%3D2"
+)
+PROFILE_URL = f"{DIARY_BASE}/api/family/mobile/v1/profile"
+EOM_REFRESH_URL = f"{UCHEBNIK_BASE}/acl/api/session/v2/refresh"
+LOG_DIR = ROOT / "logs"
+DEFAULT_LOG_FILE = LOG_DIR / "cdz.log"
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+EOM_REFRESH_MARGIN_SECONDS = 120
 EVENTS_URL = f"{DIARY_BASE}/api/eventcalendar/v1/api/events"
 LESSON_URL = f"{DIARY_BASE}/api/family/mobile/v1/lesson_schedule_items/{{event_id}}"
 LAUNCH_URL = f"{DIARY_BASE}/api/ej/partners/v1/homeworks/launch"
@@ -150,12 +162,67 @@ HELP_TEXT = """
 """.strip()
 
 
+logger = logging.getLogger("cdz")
+
+
 class CdzError(Exception):
     pass
 
 
-class LlmQuotaExceeded(CdzError):
-    pass
+def configure_console() -> None:
+    """Включить UTF-8 и не падать на символах в старом cmd.exe."""
+    if sys.platform == "win32":
+        os.environ.setdefault("PYTHONUTF8", "1")
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def setup_logging(
+    level: str = "INFO",
+    log_file: str | Path | None = None,
+) -> None:
+    """Настроить файл логов и краткий вывод предупреждений в консоль."""
+    log_path = Path(log_file).expanduser() if log_file else DEFAULT_LOG_FILE
+    if not log_path.is_absolute():
+        log_path = ROOT / log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    numeric_level = getattr(logging, str(level).upper(), logging.INFO)
+
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=2 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(numeric_level)
+    file_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    root.addHandler(file_handler)
+
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(
+        logging.DEBUG if numeric_level <= logging.DEBUG else logging.WARNING
+    )
+    console_handler.setFormatter(
+        logging.Formatter("%(levelname)s: %(message)s")
+    )
+    root.addHandler(console_handler)
+    logger.debug("Логирование включено: %s (%s)", log_path, level.upper())
 
 
 @dataclass
@@ -207,128 +274,286 @@ class Config:
     person_id: str
 
 
-CLOUDFLARE_LLM_BASE_URL = (
-    "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
-)
-CLOUDFLARE_LLM_MODEL = "@cf/qwen/qwen3.8-27b"
-
-DEFAULT_LLM_BASE_URL = CLOUDFLARE_LLM_BASE_URL
-DEFAULT_LLM_MODEL = CLOUDFLARE_LLM_MODEL
-
-
-@dataclass
-class LlmConfig:
-    api_key: str
-    base_url: str
-    model: str
-    timeout: int = 120
-    max_tokens: int = 6000
-    send_images: bool = True
-    reasoning_effort: str | None = None
+def token_seconds_left(token: str) -> int | None:
+    payload = jwt_payload(token)
+    exp = payload.get("exp")
+    if not exp:
+        return None
+    try:
+        return int(exp) - int(time.time())
+    except (TypeError, ValueError):
+        return None
 
 
-def load_config() -> Config:
+def token_expiry_text(token: str) -> str:
+    payload = jwt_payload(token)
+    exp = payload.get("exp")
+    if not exp:
+        return "срок действия неизвестен"
+    try:
+        dt = datetime.fromtimestamp(int(exp)).astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M:%S %z")
+    except (TypeError, ValueError, OSError):
+        return "срок действия неизвестен"
+
+
+def extract_profile_id(payload: dict[str, Any]) -> str:
+    profiles = payload.get("prf")
+    if isinstance(profiles, list):
+        for profile in profiles:
+            if (
+                isinstance(profile, dict)
+                and str(profile.get("type") or "") == "student"
+                and profile.get("id")
+            ):
+                return str(profile["id"])
+        for profile in profiles:
+            if isinstance(profile, dict) and profile.get("id"):
+                return str(profile["id"])
+    for key in ("profile_id", "profileId", "prid"):
+        value = payload.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def extract_person_id(payload: dict[str, Any]) -> str:
+    for key in ("msh", "person_id", "personId", "prs"):
+        value = payload.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def update_env_file(updates: dict[str, str]) -> None:
+    """Аккуратно обновить значения в .env, сохранив остальные строки."""
+    lines: list[str] = []
+    if ENV_PATH.exists():
+        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    result: list[str] = []
+    for line in lines:
+        match = re.match(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if match and match.group(2) in remaining:
+            key = match.group(2)
+            result.append(f"{match.group(1)}{key}={remaining.pop(key)}")
+        else:
+            result.append(line)
+    for key, value in remaining.items():
+        result.append(f"{key}={value}")
+
+    content = "\n".join(result).rstrip("\n") + "\n"
+    tmp_path = ENV_PATH.with_name(ENV_PATH.name + ".tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    if ENV_PATH.exists():
+        try:
+            os.chmod(tmp_path, ENV_PATH.stat().st_mode)
+        except OSError:
+            pass
+    os.replace(tmp_path, ENV_PATH)
+    logger.info("Файл .env обновлён: %s", ", ".join(updates))
+
+
+def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
+    """Обновить aupd_token через refresh-token и вернуть новую пару."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Origin": DIARY_BASE,
+            "Referer": f"{DIARY_BASE}/diary/schedules/day",
+        }
+    )
+    try:
+        resp = session.post(
+            MESH_REFRESH_URL,
+            cookies={"aupd_refresh_token": refresh_token},
+            data={},
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise CdzError(f"Не удалось обновить токен: {exc}") from exc
+    if not resp.ok:
+        logger.warning(
+            "Обновление MESH_TOKEN не удалось: HTTP %s", resp.status_code
+        )
+        raise CdzError(
+            "Не удалось автоматически обновить MESH_TOKEN "
+            f"(HTTP {resp.status_code}). Открой ссылку для обновления "
+            f"токена и обнови cookies aupd_token/aupd_refresh_token:\n"
+            f"{MESH_REFRESH_LINK}"
+        )
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    nested = data.get("user_authentication_for_mobile_response")
+    if isinstance(nested, dict):
+        data = nested
+    access_token = (
+        data.get("access_token")
+        or data.get("mesh_access_token")
+        or data.get("token")
+        or resp.cookies.get("aupd_token")
+        or session.cookies.get("aupd_token")
+    )
+    new_refresh = (
+        data.get("refresh_token")
+        or data.get("mesh_refresh_token")
+        or resp.cookies.get("aupd_refresh_token")
+        or session.cookies.get("aupd_refresh_token")
+        or refresh_token
+    )
+    if not isinstance(access_token, str) or not access_token:
+        raise CdzError("Сервер обновления токена не вернул access_token.")
+    if not jwt_payload(access_token):
+        raise CdzError("Сервер обновления токена вернул некорректный токен.")
+    logger.info(
+        "Токен MESH_TOKEN обновлён через refresh-token, действует до %s",
+        token_expiry_text(access_token),
+    )
+    return access_token, str(new_refresh)
+
+
+def fetch_profile_id_from_token(token: str) -> str:
+    """Получить profile_id по одному токену через mobile API дневника."""
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Authorization": f"Bearer {token}",
+            "Auth-Token": token,
+            "X-Mes-Subsystem": "familymp",
+            "Client-Type": "diary-mobile",
+        }
+    )
+    try:
+        resp = session.get(PROFILE_URL, timeout=30)
+    except requests.RequestException as exc:
+        raise CdzError(
+            f"Не удалось получить profile_id из токена: {exc}"
+        ) from exc
+    if not resp.ok:
+        raise CdzError(
+            "Не удалось получить profile_id из токена: "
+            f"HTTP {resp.status_code}. Проверь MESH_TOKEN или укажи "
+            "PROFILE_ID в .env."
+        )
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise CdzError("Профиль вернул не JSON.") from exc
+
+    profile = data.get("profile") if isinstance(data, dict) else None
+    if isinstance(profile, dict):
+        if str(profile.get("type") or "") == "student" and profile.get("id"):
+            return str(profile["id"])
+    children = data.get("children") if isinstance(data, dict) else None
+    if isinstance(children, list):
+        for child in children:
+            if isinstance(child, dict) and child.get("id"):
+                return str(child["id"])
+    if isinstance(profile, dict) and profile.get("id"):
+        return str(profile["id"])
+    raise CdzError(
+        "В ответе профиля нет id ученика. Укажи PROFILE_ID в .env."
+    )
+
+
+def load_config(*, allow_refresh: bool = True) -> Config:
     token = get_env("MESH_TOKEN") or get_env("MESH_JWT_TOKEN")
     if not token:
         raise CdzError(
             "В .env не найден MESH_TOKEN.\n"
-            "Открой school.mos.ru, F12 -> Network -> любой запрос к API -> "
-            "скопируй заголовок Authorization (без слова Bearer)."
+            f"Открой ссылку, войди в МЭШ и скопируй cookie aupd_token:\n"
+            f"{MESH_REFRESH_LINK}"
         )
+
+    refresh_token = get_env("MESH_REFRESH_TOKEN")
+    seconds_left = token_seconds_left(token)
+    if (
+        seconds_left is not None
+        and seconds_left <= TOKEN_REFRESH_MARGIN_SECONDS
+    ):
+        if allow_refresh and refresh_token:
+            logger.info(
+                "MESH_TOKEN истекает через %s с — обновляю", seconds_left
+            )
+            try:
+                token, refresh_token = refresh_mesh_tokens(refresh_token)
+                update_env_file(
+                    {
+                        "MESH_TOKEN": token,
+                        "MESH_REFRESH_TOKEN": refresh_token,
+                    }
+                )
+                os.environ["MESH_TOKEN"] = token
+                os.environ["MESH_REFRESH_TOKEN"] = refresh_token
+                seconds_left = token_seconds_left(token)
+                print(
+                    "Токен MESH_TOKEN автоматически обновлён "
+                    f"(действует до {token_expiry_text(token)})."
+                )
+            except CdzError as exc:
+                if seconds_left <= 30:
+                    raise CdzError(
+                        f"{exc}\n"
+                        f"Ссылка для обновления: {MESH_REFRESH_LINK}"
+                    ) from exc
+                logger.warning("%s", exc)
+                print(f"⚠ {exc}")
+        elif seconds_left <= 30:
+            raise CdzError(
+                "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
+                "обнови cookie aupd_token/aupd_refresh_token:\n"
+                f"{MESH_REFRESH_LINK}"
+            )
+        else:
+            logger.warning(
+                "MESH_TOKEN скоро истечёт (через %s с); "
+                "MESH_REFRESH_TOKEN не задан",
+                seconds_left,
+            )
 
     payload = jwt_payload(token)
     exp = payload.get("exp")
-    if exp and int(exp) <= int(datetime.now().timestamp()) + 30:
+    if exp and int(exp) <= int(time.time()) + 30:
         raise CdzError(
-            "Токен MESH_TOKEN истёк. Получи новый токен на school.mos.ru "
-            "(F12 -> Network -> Authorization) и обнови .env."
+            "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
+            "скопируй новые cookie aupd_token/aupd_refresh_token:\n"
+            f"{MESH_REFRESH_LINK}"
         )
 
-    profile_id = get_env("PROFILE_ID") or get_env("MESH_STUDENT_ID")
+    person_id = extract_person_id(payload) or get_env("PERSON_ID")
+    if not person_id:
+        raise CdzError(
+            "Не удалось определить PERSON_ID из токена. "
+            "Укажи PERSON_ID в .env (обычно claim msh)."
+        )
+
+    profile_id = (
+        extract_profile_id(payload)
+        or get_env("PROFILE_ID")
+        or get_env("MESH_STUDENT_ID")
+    )
     if not profile_id:
-        raise CdzError("В .env не найден PROFILE_ID (id профиля ученика).")
+        profile_id = fetch_profile_id_from_token(token)
 
-    person_id = get_env("PERSON_ID")
-    if not person_id:
-        person_id = payload.get("msh")
-    if not person_id:
-        raise CdzError(
-            "В .env не найден PERSON_ID, и его не удалось достать из токена."
-        )
-
-    return Config(token=token, profile_id=str(profile_id), person_id=str(person_id))
-
-
-def load_llm_config(
-    *,
-    model: str | None = None,
-    base_url: str | None = None,
-    send_images: bool | None = None,
-) -> LlmConfig | None:
-    """Загрузить настройки OpenAI-совместимого LLM API.
-
-    По умолчанию используется Cloudflare Workers AI (LLM_ACCOUNT_ID +
-    LLM_API_KEY). Любой другой OpenAI-совместимый endpoint подключается
-    через LLM_BASE_URL.
-    """
-    api_key = (
-        get_env("LLM_API_KEY")
-        or get_env("CLOUDFLARE_API_TOKEN")
-        or get_env("GEMINI_API_KEY")
-        or get_env("GOOGLE_API_KEY")
+    logger.info(
+        "Конфигурация: profile_id=%s, person_id=%s, токен до %s",
+        profile_id,
+        person_id,
+        token_expiry_text(token),
     )
-    if not api_key:
-        return None
-
-    account_id = (
-        get_env("LLM_ACCOUNT_ID") or get_env("CLOUDFLARE_ACCOUNT_ID")
-    )
-    resolved_base = base_url or get_env("LLM_BASE_URL")
-    if not resolved_base and account_id:
-        resolved_base = CLOUDFLARE_LLM_BASE_URL.format(
-            account_id=account_id
-        )
-    resolved_base = resolved_base or DEFAULT_LLM_BASE_URL
-    if "{account_id}" in resolved_base:
-        if not account_id:
-            raise CdzError(
-                "В LLM_BASE_URL указан {account_id}, но LLM_ACCOUNT_ID "
-                "не заполнен. Добавь id аккаунта Cloudflare в .env."
-            )
-        resolved_base = resolved_base.replace("{account_id}", account_id)
-    resolved_base = resolved_base.rstrip("/")
-
-    resolved_model = model or get_env("LLM_MODEL")
-    if not resolved_model:
-        if "api.cloudflare.com" in resolved_base:
-            resolved_model = CLOUDFLARE_LLM_MODEL
-        else:
-            resolved_model = DEFAULT_LLM_MODEL
-
-    timeout_raw = get_env("LLM_TIMEOUT", "120")
-    try:
-        timeout = max(10, int(timeout_raw))
-    except (TypeError, ValueError):
-        timeout = 120
-
-    max_tokens_raw = get_env("LLM_MAX_TOKENS", "6000")
-    try:
-        max_tokens = max(256, int(max_tokens_raw))
-    except (TypeError, ValueError):
-        max_tokens = 6000
-
-    if send_images is None:
-        images_raw = (get_env("LLM_IMAGES", "1") or "1").lower()
-        send_images = images_raw not in ("0", "false", "no", "off")
-
-    return LlmConfig(
-        api_key=api_key,
-        base_url=resolved_base,
-        model=resolved_model,
-        timeout=timeout,
-        max_tokens=max_tokens,
-        send_images=send_images,
-        reasoning_effort=get_env("LLM_REASONING_EFFORT"),
+    return Config(
+        token=token,
+        profile_id=str(profile_id),
+        person_id=str(person_id),
     )
 
 
@@ -342,7 +567,7 @@ def make_session(token: str) -> requests.Session:
     session.headers.update({"User-Agent": USER_AGENT})
     session.cookies.set("auth_token", token, domain=".mos.ru", path="/")
     session.cookies.set("aupd_token", token, domain=".mos.ru", path="/")
-    print(f"[debug] Сессия создана. Куки: {len(session.cookies)} шт.")
+    logger.debug("HTTP-сессия создана, cookies: %s", len(session.cookies))
     return session
 
 
@@ -431,8 +656,12 @@ def collect_cdz(
     date_to: date,
     workers: int = 12,
 ) -> list[CdzItem]:
+    logger.info(
+        "Получаю ЦДЗ из дневника за %s — %s", date_from, date_to
+    )
     events = fetch_events(session, cfg, date_from, date_to)
     if not events:
+        logger.info("Событий дневника за период не найдено")
         return []
 
     events_with_homework = [
@@ -492,6 +721,7 @@ def collect_cdz(
     result.sort(key=lambda item: (item.event_date, item.subject, item.title))
     for index, item in enumerate(result, start=1):
         item.index = index
+    logger.info("Найдено ЦДЗ: %s", len(result))
     return result
 
 
@@ -605,27 +835,36 @@ def authenticate_uchebnik(
 ) -> UchebnikSession:
     state = "cdz-" + uuid.uuid4().hex
     auth_url = OAUTH_URL.format(state=state)
-    print(f"[debug] OAuth: запрос к {auth_url[:80]}...")
+    logger.debug("OAuth: запрос к %s", auth_url[:80])
 
     resp = session.get(auth_url, timeout=30)
-    print(f"[debug] OAuth: статус {resp.status_code}, редиректов {len(resp.history)}")
+    logger.debug(
+        "OAuth: статус %s, редиректов %s", resp.status_code, len(resp.history)
+    )
     check_response(resp, "Ошибка OAuth-авторизации в библиотеке МЭШ")
 
     code = None
-    candidates = [resp.url or ""] + [h.headers.get("Location", "") for h in resp.history]
+    candidates = [resp.url or ""] + [
+        h.headers.get("Location", "") for h in resp.history
+    ]
     candidates.append(resp.text or "")
     for candidate in candidates:
-        match = re.search(r"code=([a-f0-9-]+)", urllib.parse.unquote(candidate))
+        match = re.search(
+            r"code=([a-f0-9-]+)", urllib.parse.unquote(candidate)
+        )
         if match:
             code = match.group(1)
-            print(f"[debug] OAuth: найден code={code[:8]}...")
+            logger.debug("OAuth: найден code=%s...", code[:8])
             break
 
     if not code:
-        print("[debug] OAuth: code не найден. Вот что было:")
-        print(f"[debug]   Итоговый URL: {resp.url}")
-        for h in resp.history:
-            print(f"[debug]   Redirect: {h.status_code} -> {h.headers.get('Location', '')[:100]}")
+        logger.debug("OAuth: code не найден, итоговый URL: %s", resp.url)
+        for history in resp.history:
+            logger.debug(
+                "OAuth redirect: %s -> %s",
+                history.status_code,
+                history.headers.get("Location", "")[:100],
+            )
         raise CdzError(
             "Не удалось получить OAuth-код. Возможно, токен МЭШ не подходит "
             "для библиотеки uchebnik.mos.ru."
@@ -659,6 +898,13 @@ def authenticate_uchebnik(
             "Не удалось определить profile_id/user_id для webtests API."
         )
 
+    logger.info(
+        "Авторизация в библиотеке выполнена: profile_id=%s, user_id=%s, "
+        "токен до %s",
+        profile_id,
+        user_id,
+        token_expiry_text(str(token)),
+    )
     return UchebnikSession(
         token=str(token),
         profile_id=str(profile_id),
@@ -687,15 +933,74 @@ def test_headers(auth: UchebnikSession) -> dict[str, str]:
     }
 
 
+def refresh_uchebnik_session(
+    session: requests.Session, auth: UchebnikSession
+) -> UchebnikSession:
+    """Обновить accessTokenEom (живёт 15 минут) без повторного OAuth."""
+    logger.info("Обновляю токен библиотеки (accessTokenEom)")
+    resp = session.post(
+        EOM_REFRESH_URL,
+        headers={
+            **test_headers(auth),
+            "Content-Type": "application/json",
+        },
+        data=b"null",
+        timeout=30,
+    )
+    check_response(resp, "Не удалось обновить токен библиотеки")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise CdzError(
+            "Обновление токена библиотеки вернуло не JSON."
+        ) from exc
+    new_token = data.get("accessTokenEom")
+    if not new_token:
+        raise CdzError(
+            "В ответе обновления нет accessTokenEom. Выполни вход заново."
+        )
+    auth.token = str(new_token)
+    if data.get("profileId"):
+        auth.profile_id = str(data["profileId"])
+    if data.get("userId"):
+        auth.user_id = str(data["userId"])
+    logger.info(
+        "Токен библиотеки обновлён, действует до %s",
+        token_expiry_text(auth.token),
+    )
+    return auth
+
+
+def ensure_uchebnik_token(
+    session: requests.Session,
+    auth: UchebnikSession,
+    *,
+    min_ttl: int = EOM_REFRESH_MARGIN_SECONDS,
+) -> None:
+    seconds_left = token_seconds_left(auth.token)
+    if seconds_left is None or seconds_left > min_ttl:
+        return
+    try:
+        refresh_uchebnik_session(session, auth)
+    except CdzError as exc:
+        logger.warning("Не удалось обновить токен библиотеки: %s", exc)
+        if seconds_left <= 0:
+            raise
+
+
 def get_challenge_info(
     session: requests.Session, auth: UchebnikSession, challenge_id: str
 ) -> dict[str, Any] | None:
+    ensure_uchebnik_token(session, auth)
     url = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/{challenge_id}/info"
-    print(f"[debug] info: GET {url}")
+    logger.debug("GET %s", url)
     resp = session.get(url, headers=test_headers(auth), timeout=30)
-    print(f"[debug] info: статус {resp.status_code}")
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = session.get(url, headers=test_headers(auth), timeout=30)
+    logger.debug("info: HTTP %s", resp.status_code)
     if not resp.ok:
-        print(f"[debug] info: ответ {resp.text[:200]}")
+        logger.debug("info: ответ %s", (resp.text or "")[:200])
         return None
     try:
         return resp.json()
@@ -723,41 +1028,51 @@ def start_attempt(
         "context": player.get("context", ""),
         "contextCorrupted": False,
     }
-
-    print(f"[debug] start-attempt: challenge_id={challenge_id}")
-    print(f"[debug] start-attempt: actor={str(body.get('actorParam', ''))[:80]}")
-    print(f"[debug] start-attempt: registration={str(body.get('registrationParam', ''))[:80]}")
-    print(f"[debug] start-attempt: context={str(body.get('context', ''))[:80]}")
-    print(f"[debug] start-attempt: activityId={str(body.get('activityIdParam', ''))[:80]}")
-
-    url = f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/{challenge_id}/start-attempt"
-    print(f"[debug] start-attempt: POST {url}")
-
+    url = (
+        f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/"
+        f"{challenge_id}/start-attempt"
+    )
+    logger.debug(
+        "start-attempt: challenge_id=%s, activityId=%s",
+        challenge_id,
+        str(body.get("activityIdParam", ""))[:80],
+    )
+    ensure_uchebnik_token(session, auth)
     resp = session.post(
         url,
         headers=test_headers(auth),
         json=body,
         timeout=30,
     )
-
-    print(f"[debug] start-attempt: статус {resp.status_code}")
-    
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = session.post(
+            url, headers=test_headers(auth), json=body, timeout=30
+        )
     if not resp.ok:
-        print(f"[debug] start-attempt: тело ошибки {resp.text[:500]}")
-
+        logger.warning(
+            "start-attempt HTTP %s: %s",
+            resp.status_code,
+            (resp.text or "")[:500],
+        )
     check_response(resp, "Не удалось начать попытку прохождения ЦДЗ")
-    
+
     data = resp.json()
     attempt_id = data.get("challenge_attempt_id") or data.get("id")
-    print(f"[debug] start-attempt: attempt_id={attempt_id}")
-    
     if not attempt_id:
-        print(f"[debug] start-attempt: ответ сервера {json.dumps(data, ensure_ascii=False)[:500]}")
+        logger.error(
+            "start-attempt: сервер не вернул id попытки: %s",
+            json.dumps(data, ensure_ascii=False)[:500],
+        )
         raise CdzError(
             "Сервер не вернул id попытки:\n"
             + json.dumps(data, ensure_ascii=False)[:500]
         )
-    
+    logger.info(
+        "Попытка запущена: challenge_id=%s, attempt_id=%s",
+        challenge_id,
+        attempt_id,
+    )
     data.setdefault("challenge_attempt_id", attempt_id)
     return data
 
@@ -767,17 +1082,35 @@ def complete_attempt(
     auth: UchebnikSession,
     challenge_id: str,
 ) -> dict[str, Any] | None:
-    resp = session.post(
+    ensure_uchebnik_token(session, auth)
+    url = (
         f"{UCHEBNIK_BASE}/webtests/exam/rest/secure/challenge/"
-        f"{challenge_id}/complete_attempt",
+        f"{challenge_id}/complete_attempt"
+    )
+    resp = session.post(
+        url,
         headers={**test_headers(auth), "Content-Type": "application/json"},
         json={"challenge_id": challenge_id},
         timeout=30,
     )
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = session.post(
+            url,
+            headers={**test_headers(auth), "Content-Type": "application/json"},
+            json={"challenge_id": challenge_id},
+            timeout=30,
+        )
     if not resp.ok:
+        logger.warning(
+            "complete_attempt HTTP %s: %s",
+            resp.status_code,
+            (resp.text or "")[:1000],
+        )
         print(f"⚠ Не удалось завершить попытку: HTTP {resp.status_code}")
         print((resp.text or "")[:1000])
         return None
+    logger.info("Попытка завершена: challenge_id=%s", challenge_id)
     try:
         return resp.json()
     except ValueError:
@@ -797,7 +1130,12 @@ def api_get_json(
     *,
     allow_forbidden: bool = False,
 ) -> dict[str, Any] | None:
+    ensure_uchebnik_token(session, auth)
+    logger.debug("GET %s", url)
     resp = session.get(url, headers=test_headers(auth), timeout=30)
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = session.get(url, headers=test_headers(auth), timeout=30)
     if allow_forbidden and resp.status_code == 403:
         return None
     check_response(resp, what)
@@ -965,13 +1303,24 @@ def create_preview_challenge(
     spec_id: Any,
 ) -> str | None:
     """Создать preview-чемпионат по спецификации и вернуть его id."""
+    ensure_uchebnik_token(session, auth)
+    url = PREVIEW_URL.format(spec_id=spec_id)
     resp = session.get(
-        PREVIEW_URL.format(spec_id=spec_id),
+        url,
         headers=test_headers(auth),
         params={"mode": PREVIEW_MODE},
         timeout=60,
         allow_redirects=False,
     )
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = session.get(
+            url,
+            headers=test_headers(auth),
+            params={"mode": PREVIEW_MODE},
+            timeout=60,
+            allow_redirects=False,
+        )
     if resp.status_code not in (301, 302, 303, 307, 308):
         print(
             f"⚠ Preview спецификации {spec_id}: HTTP {resp.status_code}"
@@ -2083,20 +2432,8 @@ def build_answer(task: dict[str, Any], raw: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# LLM-решатель (OpenAI-совместимый API: Cloudflare, Gemini, DeepSeek, ...)
+# Проверка и отображение ответов
 # ---------------------------------------------------------------------------
-
-SUPPORTED_LLM_TYPES = {
-    "answer/single",
-    "answer/multiple",
-    "answer/number",
-    "answer/number/interval",
-    "answer/string",
-    "answer/string/multiple",
-    "answer/order",
-    "answer/match",
-    "answer/groups",
-}
 
 
 def _option_ids(task: dict[str, Any]) -> list[str]:
@@ -2243,14 +2580,12 @@ def validate_answer_payload(
     return False, "неизвестный тип ответа"
 
 
-def _option_number(
+def _filtered_options(
     task: dict[str, Any],
-    option_id: Any,
     *,
     types: tuple[str, ...] | None = None,
     exclude_types: tuple[str, ...] | None = None,
-) -> str:
-    """Номер варианта в той же нумерации, что видит LLM в промпте."""
+) -> list[dict[str, Any]]:
     options = (task.get("answer") or {}).get("options") or []
     subset: list[dict[str, Any]] = []
     for option in options:
@@ -2264,27 +2599,88 @@ def _option_number(
         ):
             continue
         subset.append(option)
+    return subset
+
+
+def _find_option(
+    task: dict[str, Any],
+    option_id: Any,
+    *,
+    types: tuple[str, ...] | None = None,
+    exclude_types: tuple[str, ...] | None = None,
+) -> dict[str, Any] | None:
+    for option in _filtered_options(
+        task, types=types, exclude_types=exclude_types
+    ):
+        if str(option.get("id")) == str(option_id):
+            return option
+    return None
+
+
+def _option_number(
+    task: dict[str, Any],
+    option_id: Any,
+    *,
+    types: tuple[str, ...] | None = None,
+    exclude_types: tuple[str, ...] | None = None,
+) -> str:
+    """Номер варианта в списке вариантов задания."""
+    subset = _filtered_options(task, types=types, exclude_types=exclude_types)
     for index, option in enumerate(subset, start=1):
         if str(option.get("id")) == str(option_id):
             return str(index)
     return str(option_id)
 
 
+def _option_text_label(
+    task: dict[str, Any],
+    option_id: Any,
+    *,
+    types: tuple[str, ...] | None = None,
+    exclude_types: tuple[str, ...] | None = None,
+) -> str:
+    """Текст варианта (или его id, если текста нет)."""
+    option = _find_option(
+        task, option_id, types=types, exclude_types=exclude_types
+    )
+    if not option:
+        return str(option_id)
+    text = str(option.get("text") or "").strip()
+    content = option_content(option)
+    if content and content != text:
+        text = (text + " " + content).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or f"id={option_id}"
+
+
 def render_answer_payload(
-    task: dict[str, Any], payload: dict[str, Any]
+    task: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    text_answers: bool = False,
 ) -> str:
     """Показать ответ в виде, понятном человеку и модели."""
     task_type = answer_type(task) or str(payload.get("@answer_type") or "")
 
     if task_type == "answer/single":
+        if text_answers:
+            return _option_text_label(task, payload.get("id"))
         return _option_number(task, payload.get("id"))
 
     if task_type == "answer/multiple":
         ids = payload.get("ids") or []
+        if text_answers:
+            return "; ".join(
+                _option_text_label(task, value) for value in ids
+            )
         return ", ".join(_option_number(task, value) for value in ids)
 
     if task_type == "answer/order":
         ids = payload.get("ids_order") or []
+        if text_answers:
+            return " → ".join(
+                _option_text_label(task, value) for value in ids
+            )
         return " → ".join(_option_number(task, value) for value in ids)
 
     if task_type == "answer/number":
@@ -2312,6 +2708,20 @@ def render_answer_payload(
         matches = payload.get("match") or {}
         pairs: list[str] = []
         for source_id, target_ids in matches.items():
+            if text_answers:
+                source_label = _option_text_label(
+                    task, source_id, types=("match/source",)
+                )
+                target_labels = [
+                    _option_text_label(
+                        task, value, types=("match/target",)
+                    )
+                    for value in (target_ids or [])
+                ]
+                pairs.append(
+                    f"{source_label} → {', '.join(target_labels)}"
+                )
+                continue
             source_number = _option_number(
                 task, source_id, types=("match/source",)
             )
@@ -2320,12 +2730,28 @@ def render_answer_payload(
                 for value in (target_ids or [])
             ]
             pairs.append(f"{source_number}-{'/'.join(target_numbers)}")
-        return ", ".join(pairs)
+        separator = "; " if text_answers else ", "
+        return separator.join(pairs)
 
     if task_type == "answer/groups":
         parts: list[str] = []
         for group in payload.get("groups") or []:
             if not isinstance(group, dict):
+                continue
+            if text_answers:
+                group_label = _option_text_label(
+                    task, group.get("group_id"), types=("group",)
+                )
+                item_labels = [
+                    _option_text_label(
+                        task, value, exclude_types=("group",)
+                    )
+                    for value in (group.get("options_ids") or [])
+                ]
+                parts.append(
+                    f"группа «{group_label}»: "
+                    f"{', '.join(item_labels) or '—'}"
+                )
                 continue
             group_number = _option_number(
                 task, group.get("group_id"), types=("group",)
@@ -2343,10 +2769,15 @@ def render_answer_payload(
 
 
 def _safe_render_answer(
-    task: dict[str, Any], payload: dict[str, Any]
+    task: dict[str, Any],
+    payload: dict[str, Any],
+    *,
+    text_answers: bool = False,
 ) -> str:
     try:
-        return render_answer_payload(task, payload)
+        return render_answer_payload(
+            task, payload, text_answers=text_answers
+        )
     except Exception:
         return json.dumps(payload, ensure_ascii=False)
 
@@ -2355,6 +2786,8 @@ def print_first_task_summary(
     tasks: list[tuple[dict[str, Any], dict[str, Any]]],
     answers: dict[str, dict[str, Any]] | None = None,
     extra_answers: dict[str, dict[str, Any]] | None = None,
+    *,
+    text_answers: bool = False,
 ) -> None:
     """Показать первый вопрос ЦДЗ и известные ответы по всем заданиям."""
     if not tasks:
@@ -2375,7 +2808,9 @@ def print_first_task_summary(
     if first_payload:
         print(
             "\nОтвет на первый вопрос: "
-            + _safe_render_answer(first_task, first_payload)
+            + _safe_render_answer(
+                first_task, first_payload, text_answers=text_answers
+            )
         )
     else:
         print("\nОтвет на первый вопрос: неизвестен.")
@@ -2385,295 +2820,12 @@ def print_first_task_summary(
         task_id = str(task.get("id"))
         payload = answer_map.get(task_id)
         if payload:
-            answer_text = _safe_render_answer(task, payload)
+            answer_text = _safe_render_answer(
+                task, payload, text_answers=text_answers
+            )
         else:
             answer_text = "неизвестен"
         print(f"  {number}. [id {task_id}] {answer_text}")
-
-
-def extract_json_object(text: str) -> dict[str, Any]:
-    """Достать JSON-объект ответа модели, даже если есть ```json.
-
-    Если модель нарассуждала несколько JSON-объектов, выбираем последний
-    с полем ``answer``: именно он обычно является итоговым ответом.
-    """
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    decoder = json.JSONDecoder()
-    found: list[dict[str, Any]] = []
-    for index, char in enumerate(cleaned):
-        if char != "{":
-            continue
-        try:
-            value, _end = decoder.raw_decode(cleaned[index:])
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            found.append(value)
-    for value in reversed(found):
-        if "answer" in value:
-            return value
-    if found:
-        return found[0]
-    raise CdzError("LLM не вернула JSON-объект.")
-
-
-def llm_chat(
-    config: LlmConfig,
-    messages: list[dict[str, Any]],
-    *,
-    max_tokens: int = 6000,
-    temperature: float = 0.2,
-    debug: bool = False,
-) -> str:
-    url = f"{config.base_url}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.api_key}",
-        "Content-Type": "application/json",
-    }
-    body = {
-        "model": config.model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if config.reasoning_effort:
-        body["reasoning_effort"] = config.reasoning_effort
-
-    last_error = ""
-    for attempt in range(1, 4):
-        try:
-            response = requests.post(
-                url, headers=headers, json=body, timeout=config.timeout
-            )
-        except requests.RequestException as exc:
-            last_error = str(exc)
-            if attempt == 3:
-                break
-            delay = 2**attempt
-            print(f"⏳ LLM: сетевая ошибка, повтор через {delay} с...")
-            time.sleep(delay)
-            continue
-
-        if response.status_code == 429:
-            text = response.text or ""
-            if "daily free allocation" in text or "used up" in text:
-                raise LlmQuotaExceeded(
-                    "LLM: дневная бесплатная квота Cloudflare исчерпана. "
-                    "Подожди сброса квоты (00:00 UTC) или подключи другого "
-                    "OpenAI-совместимого провайдера через LLM_BASE_URL."
-                )
-        if response.status_code in (429, 500, 502, 503, 504):
-            last_error = f"HTTP {response.status_code}: {response.text[:300]}"
-            if attempt == 3:
-                break
-            retry_after = response.headers.get("Retry-After")
-            try:
-                delay = float(retry_after) if retry_after else float(2**attempt)
-            except ValueError:
-                delay = float(2**attempt)
-            delay = min(delay, 30.0)
-            print(
-                f"⏳ LLM временно недоступна (HTTP {response.status_code}), "
-                f"повтор через {delay:.0f} с..."
-            )
-            time.sleep(delay)
-            continue
-
-        if response.status_code in (401, 403):
-            raise CdzError(
-                "LLM отклонила API-ключ "
-                f"(HTTP {response.status_code}). Проверь LLM_API_KEY в .env.\n"
-                f"{response.text[:500]}"
-            )
-        if (
-            response.status_code == 400
-            and "max_tokens" in response.text
-            and "max_completion_tokens" in response.text
-        ):
-            body.pop("max_tokens", None)
-            body["max_completion_tokens"] = max_tokens
-            print("⏳ LLM: повторяю запрос с max_completion_tokens...")
-            continue
-        if not response.ok:
-            raise CdzError(
-                f"LLM API: HTTP {response.status_code}\n{response.text[:1000]}"
-            )
-
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise CdzError("LLM API вернула не JSON.") from exc
-
-        if debug:
-            print("\n[LLM raw]", json.dumps(data, ensure_ascii=False)[:3000])
-
-        if data.get("success") is False:
-            errors = data.get("errors") or data.get("messages") or []
-            raise CdzError(f"LLM API вернула ошибку: {errors}")
-
-        choices = data.get("choices") or []
-        if not choices:
-            raise CdzError("LLM API вернула пустой ответ.")
-        choice = choices[0]
-        message = choice.get("message") or {}
-        content = message.get("content")
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text") or "")
-                for part in content
-                if isinstance(part, dict)
-            )
-        if not isinstance(content, str) or not content.strip():
-            # Некоторые reasoning-модели при исчерпании max_tokens
-            # оставляют пустой content, но кладут ответ в reasoning.
-            reasoning = message.get("reasoning")
-            if isinstance(reasoning, str) and reasoning.strip():
-                content = reasoning
-        if not isinstance(content, str) or not content.strip():
-            finish_reason = choice.get("finish_reason") or "unknown"
-            usage = data.get("usage") or {}
-            raise CdzError(
-                "LLM API вернула пустой текст ответа "
-                f"(finish_reason={finish_reason}, usage={usage}). "
-                "Увеличь LLM_MAX_TOKENS или LLM_TIMEOUT."
-            )
-        return content.strip()
-
-    raise CdzError(f"LLM API недоступна: {last_error}")
-
-
-def _llm_options_block(task: dict[str, Any]) -> str:
-    task_type = answer_type(task)
-    options = (task.get("answer") or {}).get("options") or []
-    if not options:
-        return ""
-
-    if task_type == "answer/match":
-        sources = typed_options(task, "match/source")
-        targets = typed_options(task, "match/target")
-        if sources and targets:
-            lines = ["Источники (слева):"]
-            for index, option in enumerate(sources, start=1):
-                lines.append(
-                    f"{index}. {option.get('text') or option_content(option)}"
-                )
-            lines.append("Цели (справа):")
-            for index, option in enumerate(targets, start=1):
-                lines.append(
-                    f"{index}. {option.get('text') or option_content(option)}"
-                )
-            return "\n".join(lines)
-
-    if task_type == "answer/groups":
-        groups = typed_options(task, "group")
-        group_ids = {str(group.get("id")) for group in groups}
-        items = [
-            option
-            for option in options
-            if str(option.get("id")) not in group_ids
-        ]
-        if groups and items:
-            lines = ["Группы:"]
-            for index, option in enumerate(groups, start=1):
-                lines.append(
-                    f"{index}. {option.get('text') or option_content(option)}"
-                )
-            lines.append("Элементы:")
-            for index, option in enumerate(items, start=1):
-                lines.append(
-                    f"{index}. {option.get('text') or option_content(option)}"
-                )
-            return "\n".join(lines)
-
-    lines = ["Варианты ответа:"]
-    for index, option in enumerate(options, start=1):
-        text = str(option.get("text") or "").strip()
-        content = option_content(option)
-        if content and content != text:
-            text = (text + " " + content).strip()
-        lines.append(f"{index}. {text or '(без текста)'}")
-    return "\n".join(lines)
-
-
-def build_llm_prompt(
-    task: dict[str, Any],
-    *,
-    subject: str = "",
-    title: str = "",
-    wrong_answers: list[dict[str, Any]] | None = None,
-) -> str:
-    task_type = answer_type(task)
-    parts: list[str] = []
-    if subject:
-        parts.append(f"Предмет: {subject}")
-    if title:
-        parts.append(f"ЦДЗ: {title}")
-    parts.append("Задание:\n" + format_question(task))
-
-    options_block = _llm_options_block(task)
-    if options_block:
-        parts.append(options_block)
-
-    if wrong_answers:
-        lines = [
-            "Ранее на это задание уже отправлялись ответы, и сервер "
-            "признал их неверными:"
-        ]
-        for record in wrong_answers:
-            answer = record.get("answer") if isinstance(record, dict) else None
-            if not isinstance(answer, dict) or not answer:
-                continue
-            lines.append(f"- {render_answer_payload(task, answer)}")
-        if len(lines) > 1:
-            lines.append(
-                "Не повторяй эти ответы. Перепроверь решение и предложи "
-                "другой ответ."
-            )
-            parts.append("\n".join(lines))
-
-    instruction = TYPE_INSTRUCTIONS.get(task_type, "")
-    if task_type == "answer/number":
-        instruction = (
-            "Верни только число без единиц измерения и пояснений. "
-            "Если чисел несколько — раздели их точкой с запятой."
-        )
-    elif task_type == "answer/single":
-        instruction = "Верни номер одного варианта из списка."
-    elif task_type == "answer/multiple":
-        instruction = "Верни номера всех подходящих вариантов через запятую."
-    elif task_type == "answer/order":
-        instruction = (
-            "Верни номера всех вариантов в правильном порядке через пробел."
-        )
-    elif task_type == "answer/match":
-        instruction = (
-            "Верни пары «номер источника-номер цели», например: 1-3, 2-1."
-        )
-    elif task_type == "answer/groups":
-        instruction = (
-            "Верни пары «номер элемента-номер группы», например: 1-2, 3-1."
-        )
-    elif task_type == "answer/string":
-        instruction = (
-            "Верни текст ответа. Если полей несколько — раздели их через |||."
-        )
-    elif task_type == "answer/string/multiple":
-        instruction = (
-            "Верни ответы по порядку, разделяя их через |||."
-        )
-
-    if instruction:
-        parts.append("Формат ответа: " + instruction)
-
-    parts.append(
-        "Реши задание самостоятельно. Если не уверен, поставь низкую "
-        "confidence, но не выдумывай."
-    )
-    return "\n\n".join(parts)
 
 
 def _external_option_line(option: dict[str, Any], index: int) -> str:
@@ -2846,195 +2998,6 @@ def save_external_prompt(text: str, challenge_id: str) -> Path:
     return path
 
 
-def _extract_json_mapping(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    decoder = json.JSONDecoder()
-    found: list[dict[str, Any]] = []
-    for index, char in enumerate(cleaned):
-        if char != "{":
-            continue
-        try:
-            value, _end = decoder.raw_decode(cleaned[index:])
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            found.append(value)
-
-    if not found:
-        raise ValueError("JSON-объект не найден.")
-
-    for value in reversed(found):
-        if isinstance(value.get("answers"), dict):
-            return value
-
-    task_like = [
-        value
-        for value in found
-        if value and all(str(key).isdigit() for key in value)
-    ]
-    if task_like:
-        merged: dict[str, Any] = {}
-        for value in task_like:
-            merged.update(value)
-        return merged
-    return found[-1]
-
-
-def parse_external_answers(
-    raw: str,
-    tasks_by_id: dict[str, dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    """Разобрать и проверить JSON, полученный от внешней нейросети."""
-    raw = raw.strip()
-    if not raw:
-        return {}
-
-    candidate = Path(raw).expanduser()
-    if not raw.startswith("{") and candidate.exists():
-        text = candidate.read_text(encoding="utf-8")
-    else:
-        text = raw
-
-    data = _extract_json_mapping(text)
-    if isinstance(data.get("answers"), dict):
-        data = data["answers"]
-
-    answers: dict[str, dict[str, Any]] = {}
-    for key, value in data.items():
-        task_id = str(key)
-        task = tasks_by_id.get(task_id)
-        if not task or value is None:
-            continue
-
-        if isinstance(value, dict):
-            if (
-                "@answer_type" not in value
-                and isinstance(value.get("answer"), dict)
-            ):
-                value = value["answer"]
-            payload = dict(value)
-            payload.setdefault("@answer_type", answer_type(task))
-        elif isinstance(value, list):
-            if answer_type(task) == "answer/number":
-                raw_value = ";".join(str(item) for item in value)
-            else:
-                raw_value = " ".join(str(item) for item in value)
-            payload = build_answer(task, raw_value)
-        else:
-            payload = build_answer(task, str(value))
-
-        if not payload:
-            continue
-        ok, reason = validate_answer_payload(task, payload)
-        if not ok:
-            print(f"⚠ Задание {task_id}: {reason} — ответ пропущен.")
-            continue
-        answers[task_id] = payload
-    return answers
-
-
-def ask_external_answers(
-    tasks: list[dict[str, Any]],
-    *,
-    challenge_id: str,
-    subject: str = "",
-    title: str = "",
-    wrong_answers: dict[str, list[dict[str, Any]]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Показать промт, принять JSON от пользователя и проверить ответы."""
-    prompt = build_external_prompt(
-        tasks,
-        subject=subject,
-        title=title,
-        wrong_answers=wrong_answers,
-    )
-    path = save_external_prompt(prompt, challenge_id)
-    print(f"\nПромт для внешней нейросети сохранён: {path.relative_to(ROOT)}")
-
-    if not sys.stdin.isatty():
-        print(
-            "Нет интерактивной консоли: получи ответ нейросети, сохрани "
-            "его в JSON и запусти снова с --answers <файл>."
-        )
-        return {}
-
-    print("\n" + "=" * 80)
-    print(prompt)
-    print("=" * 80)
-    print(
-        "Вставь JSON-ответ одной строкой или укажи путь к файлу. "
-        "Enter — пропустить."
-    )
-    try:
-        raw = input("Ответ: ").strip()
-    except EOFError:
-        print("\nНет ввода — ответы не загружены.")
-        return {}
-    if not raw:
-        return {}
-    try:
-        answers = parse_external_answers(raw, {
-            str(task.get("id")): task for task in tasks
-        })
-    except (OSError, ValueError) as exc:
-        print(f"⚠ Не удалось разобрать ответ: {exc}")
-        return {}
-    print(f"✓ Принято ответов: {len(answers)} из {len(tasks)}.")
-    return answers
-
-
-def choose_unknown_action(
-    *,
-    on_unknown: str,
-    llm_available: bool,
-    remaining: int,
-) -> str:
-    """Выбрать, что делать с заданиями без готового ответа."""
-    if on_unknown == "llm":
-        if not llm_available:
-            raise CdzError(
-                "Для --on-unknown llm нужна настроенная LLM "
-                "(LLM_API_KEY в .env)."
-            )
-        return "llm"
-    if on_unknown in ("prompt", "skip"):
-        return on_unknown
-
-    if not sys.stdin.isatty():
-        action = "llm" if llm_available else "prompt"
-        print(
-            f"\nНет интерактивной консоли — для {remaining} заданий "
-            f"выбираю {action}."
-        )
-        return action
-
-    print(
-        f"\nБез готового ответа осталось заданий: {remaining}."
-    )
-    while True:
-        print("Что делать с ними?")
-        if llm_available:
-            print("  1 — решить через LLM")
-        else:
-            print("  1 — LLM не настроена")
-        print("  2 — выдать промт для внешней нейросети")
-        print("  3 — пропустить и оставить попытку открытой")
-        raw = input("Выбор [1/2/3]: ").strip().lower()
-        if raw in ("1", "llm", "л"):
-            if llm_available:
-                return "llm"
-            print("LLM не настроена: добавь LLM_API_KEY в .env.")
-            continue
-        if raw in ("2", "prompt", "п", "промт"):
-            return "prompt"
-        if raw in ("3", "skip", "s", "пропустить", ""):
-            return "skip"
-
-
 def _collect_image_urls(value: Any, urls: list[str]) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
@@ -3048,159 +3011,40 @@ def _collect_image_urls(value: Any, urls: list[str]) -> None:
             _collect_image_urls(item, urls)
 
 
-def collect_task_images(
-    session: requests.Session,
-    auth: UchebnikSession,
-    task: dict[str, Any],
+def print_and_save_external_prompt(
+    tasks: list[dict[str, Any]],
     *,
-    limit: int = 4,
-) -> list[str]:
-    """Скачать изображения задания и вернуть data:URL для vision-модели."""
-    urls: list[str] = []
-    _collect_image_urls(task.get("question_elements") or [], urls)
-
-    unique: list[str] = []
-    for url in urls:
-        if url not in unique:
-            unique.append(url)
-
-    images: list[str] = []
-    for raw_url in unique[:limit]:
-        url = urllib.parse.urljoin(UCHEBNIK_BASE + "/", raw_url)
-        try:
-            response = session.get(
-                url, headers=test_headers(auth), timeout=30
-            )
-            if not response.ok:
-                response = session.get(url, timeout=30)
-            if not response.ok:
-                continue
-            content_type = (response.headers.get("Content-Type") or "").split(";")[0]
-            if not content_type.startswith("image/"):
-                continue
-            encoded = base64.b64encode(response.content).decode("ascii")
-            images.append(f"data:{content_type};base64,{encoded}")
-        except requests.RequestException:
-            continue
-    return images
-
-
-def solve_task_with_llm(
-    session: requests.Session,
-    auth: UchebnikSession,
-    config: LlmConfig,
-    task: dict[str, Any],
-    *,
+    challenge_id: str,
     subject: str = "",
     title: str = "",
-    wrong_answers: list[dict[str, Any]] | None = None,
-    debug: bool = False,
-) -> tuple[dict[str, Any], float, str] | None:
-    task_type = answer_type(task)
-    if task_type not in SUPPORTED_LLM_TYPES:
-        print(
-            f"⚠ LLM: тип {task_type or 'неизвестный'} пока не поддерживается."
-        )
-        return None
-
-    prompt = build_llm_prompt(
-        task,
+    wrong_answers: dict[str, list[dict[str, Any]]] | None = None,
+) -> None:
+    """Сохранить и напечатать промт для внешней нейросети."""
+    if not tasks:
+        return
+    prompt = build_external_prompt(
+        tasks,
         subject=subject,
         title=title,
         wrong_answers=wrong_answers,
     )
-    images = (
-        collect_task_images(session, auth, task)
-        if config.send_images
-        else []
+    path = save_external_prompt(prompt, challenge_id)
+    logger.info(
+        "Промт для внешней нейросети сохранён: %s (заданий: %s)",
+        path,
+        len(tasks),
     )
-    if images:
-        print(f"🖼 Передаю изображений в LLM: {len(images)}.")
-
-    user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    for image in images:
-        user_content.append(
-            {"type": "image_url", "image_url": {"url": image}}
-        )
-
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Ты — аккуратный решатель школьных заданий. "
-                "Верни ТОЛЬКО JSON-объект без markdown:\n"
-                '{"answer": "<ответ>", "confidence": 0.0, '
-                '"reasoning": "<кратко>"}\n'
-                "Поле answer должно быть строкой в формате, указанном "
-                "в задании. Не добавляй пояснения вне JSON."
-            ),
-        },
-        {"role": "user", "content": user_content},
-    ]
-
-    try:
-        raw_text = llm_chat(
-            config, messages, max_tokens=config.max_tokens, debug=debug
-        )
-    except CdzError as exc:
-        message = str(exc).lower()
-        if not images or not any(
-            marker in message for marker in ("400", "422", "image")
-        ):
-            raise
-        print(
-            "⚠ LLM не приняла изображения — повторяю запрос без них. "
-            "Для текстовой модели отключи изображения через LLM_IMAGES=0."
-        )
-        messages[1]["content"] = [{"type": "text", "text": prompt}]
-        raw_text = llm_chat(
-            config, messages, max_tokens=config.max_tokens, debug=debug
-        )
-    if debug:
-        print("\n[LLM text]", raw_text[:3000])
-
-    data = extract_json_object(raw_text)
-    raw_answer = data.get("answer")
-    if isinstance(raw_answer, str) and raw_answer.strip().startswith("{"):
-        try:
-            raw_answer = json.loads(raw_answer)
-        except ValueError:
-            pass
-    if isinstance(raw_answer, dict):
-        payload = dict(raw_answer)
-        payload.setdefault("@answer_type", task_type)
-    elif isinstance(raw_answer, list):
-        if task_type == "answer/number":
-            raw = ";".join(str(value) for value in raw_answer)
-        elif task_type in ("answer/string", "answer/string/multiple"):
-            raw = "|||".join(str(value) for value in raw_answer)
-        else:
-            raw = " ".join(str(value) for value in raw_answer)
-        payload = build_answer(task, raw)
-    elif raw_answer is None:
-        print("⚠ LLM не вернула поле answer.")
-        return None
-    else:
-        payload = build_answer(task, str(raw_answer))
-
-    if payload is None:
-        print("⚠ LLM вернула ответ в неверном формате.")
-        return None
-
-    ok, reason = validate_answer_payload(task, payload)
-    if not ok:
-        print(f"⚠ LLM вернула некорректный ответ: {reason}.")
-        return None
-
-    try:
-        confidence = float(data.get("confidence", 0.5))
-    except (TypeError, ValueError):
-        confidence = 0.5
-    if confidence > 1:
-        confidence = confidence / 100 if confidence <= 100 else 1.0
-    confidence = max(0.0, min(1.0, confidence))
-    reasoning = str(data.get("reasoning") or "").strip()
-    return payload, confidence, reasoning
+    print(
+        "\nПромт для внешней нейросети сохранён: "
+        f"{path.relative_to(ROOT)}"
+    )
+    print(
+        "Полученный JSON можно сохранить в файл и передать при следующем "
+        "запуске через --answers <файл>."
+    )
+    print("=" * 80)
+    print(prompt)
+    print("=" * 80)
 
 
 # ---------------------------------------------------------------------------
@@ -3224,13 +3068,17 @@ def submit_answer(
         ),
         "answer": payload,
     }
-
-    print(f"[debug] answer: task_id={task_id}, attempt_id={attempt_id}")
-    print(f"[debug] answer: payload={json.dumps(payload, ensure_ascii=False)[:200]}")
+    logger.debug(
+        "submit_answer: task_id=%s, attempt_id=%s, payload=%s",
+        task_id,
+        attempt_id,
+        json.dumps(payload, ensure_ascii=False)[:200],
+    )
 
     if dry_run:
         print("\n[dry-run] Ответ не отправлен:")
         print(json.dumps(body, ensure_ascii=False, indent=2))
+        logger.info("dry-run: ответ для задания %s не отправлен", task_id)
         return True
 
     boundary = "----geckoformboundary" + uuid.uuid4().hex
@@ -3241,33 +3089,63 @@ def submit_answer(
         + json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         + f"\r\n--{boundary}--\r\n"
     )
-    headers = {
-        **test_headers(auth),
-        "Content-Type": f"multipart/form-data; boundary={boundary}",
-    }
+    body_bytes = body_str.encode("utf-8")
 
-    print(f"[debug] answer: отправка POST {ANSWER_URL}")
-    try:
-        resp = session.post(
-            ANSWER_URL,
-            headers=headers,
-            data=body_str.encode("utf-8"),
-            timeout=30,
+    def send() -> requests.Response:
+        headers = {
+            **test_headers(auth),
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        return session.post(
+            ANSWER_URL, headers=headers, data=body_bytes, timeout=30
         )
+
+    logger.info(
+        "Отправляю ответ: task_id=%s, attempt_id=%s", task_id, attempt_id
+    )
+    try:
+        ensure_uchebnik_token(session, auth)
+        resp = send()
+        if resp.status_code == 401:
+            logger.warning(
+                "submit_answer: HTTP 401 для задания %s — обновляю "
+                "токен библиотеки",
+                task_id,
+            )
+            refresh_uchebnik_session(session, auth)
+            resp = send()
     except requests.RequestException as exc:
+        logger.warning(
+            "submit_answer: сетевая ошибка для задания %s: %s", task_id, exc
+        )
         print(f"✗ Сетевая ошибка: {exc}")
-        print(f"[debug] answer: сетевая ошибка {exc}")
+        return False
+    except CdzError as exc:
+        logger.warning(
+            "submit_answer: ошибка отправки задания %s: %s", task_id, exc
+        )
+        print(f"✗ Не удалось отправить ответ: {exc}")
         return False
 
-    print(f"[debug] answer: статус {resp.status_code}")
-
+    logger.debug(
+        "submit_answer: HTTP %s, ответ: %s",
+        resp.status_code,
+        (resp.text or "").strip()[:200],
+    )
     if not resp.ok:
+        logger.warning(
+            "submit_answer: HTTP %s для задания %s: %s",
+            resp.status_code,
+            task_id,
+            (resp.text or "")[:500],
+        )
         print(f"✗ Сервер отклонил ответ: HTTP {resp.status_code}")
-        print(f"[debug] answer: ответ сервера {resp.text[:500]}")
         return False
 
     text = (resp.text or "").strip()
-    print(f"[debug] answer: тело ответа {text[:200]}")
+    logger.info(
+        "Ответ отправлен: task_id=%s, HTTP %s", task_id, resp.status_code
+    )
     if text:
         print(f"✓ Ответ отправлен (HTTP {resp.status_code}): {text[:300]}")
     else:
@@ -3304,6 +3182,9 @@ def run_attempt(
     dry_run: bool = False,
     complete_mode: str = "ask",
     task_numbers: set[int] | None = None,
+    text_answers: bool = False,
+    subject_hint: str = "",
+    title_hint: str = "",
 ) -> None:
     attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
     if not attempt_id:
@@ -3320,12 +3201,36 @@ def run_attempt(
     skipped = 0
     failed = 0
 
-    def show_summary() -> None:
+    def show_final_summary() -> None:
         try:
             bank = load_answer_bank(ANSWER_BANK_PATH)
         except CdzError:
             bank = {}
-        print_first_task_summary(tasks, bank, already_answered)
+        print_first_task_summary(
+            tasks, bank, already_answered, text_answers=text_answers
+        )
+        known = {str(key): value for key, value in bank.items()}
+        known.update(
+            {str(key): value for key, value in already_answered.items()}
+        )
+        unresolved_for_prompt = [
+            task
+            for number, (_group, task) in enumerate(tasks, start=1)
+            if (task_numbers is None or number in task_numbers)
+            and str(task.get("id")) not in known
+        ]
+        if unresolved_for_prompt:
+            try:
+                wrong_known = load_wrong_answers(WRONG_ANSWERS_PATH)
+            except CdzError:
+                wrong_known = {}
+            print_and_save_external_prompt(
+                unresolved_for_prompt,
+                challenge_id=challenge_id,
+                subject=subject_hint,
+                title=title_hint,
+                wrong_answers=wrong_known,
+            )
 
     print(f"\nВ попытке {len(tasks)} заданий. Попытка №{attempt_id}.")
     if task_numbers is not None:
@@ -3401,15 +3306,23 @@ def run_attempt(
             f"Итог: отправлено {submitted}, пропущено {skipped}, "
             f"с ошибкой {failed}."
         )
+    logger.info(
+        "Итог ручного прохождения: отправлено=%s, пропущено=%s, "
+        "ошибок=%s, dry_run=%s",
+        submitted,
+        skipped,
+        failed,
+        dry_run,
+    )
 
     if dry_run:
         print("Режим dry-run: ничего не отправлено и попытка не завершена.")
-        show_summary()
+        show_final_summary()
         return
 
     if submitted == 0 and not had_answers_before:
         print("Не отправлено ни одного ответа — завершать попытку не буду.")
-        show_summary()
+        show_final_summary()
         return
 
     should_complete = complete_mode == "yes"
@@ -3422,7 +3335,7 @@ def run_attempt(
                 "Открыть ЦДЗ: "
                 f"{UCHEBNIK_BASE}/exam/challenge/{challenge_id}"
             )
-        show_summary()
+        show_final_summary()
         return
 
     if not challenge_id:
@@ -3430,7 +3343,7 @@ def run_attempt(
             "⚠ Неизвестен challenge_id — не могу завершить попытку. "
             "Ответы при этом уже отправлены. Заверши ЦДЗ вручную на сайте."
         )
-        show_summary()
+        show_final_summary()
         return
 
     print("\nЗавершаю попытку...")
@@ -3439,7 +3352,7 @@ def run_attempt(
         print("✓ Попытка завершена.")
         if result:
             print(json.dumps(result, ensure_ascii=False, indent=2)[:2000])
-    show_summary()
+    show_final_summary()
 
 
 def format_duration(seconds: float) -> str:
@@ -3530,20 +3443,16 @@ def run_auto(
     already_answered: dict[str, Any] | None = None,
     source_attempt_id: int | None = None,
     answers_file: str | None = None,
-    ignore_known: bool = False,
     dry_run: bool = False,
     complete_mode: str = "auto",
     save_answers: bool = True,
-    llm: LlmConfig | None = None,
-    min_confidence: float = 0.6,
-    debug_llm: bool = False,
-    on_unknown: str = "ask",
     platform: bool = True,
     duration_minutes: float = 0.0,
     duration_jitter_minutes: float = 0.0,
     title_hint: str = "",
     subject_hint: str = "",
     task_numbers: set[int] | None = None,
+    text_answers: bool = False,
 ) -> None:
     already_answered = {
         str(key): value for key, value in (already_answered or {}).items()
@@ -3569,22 +3478,17 @@ def run_auto(
         if source_result:
             source_answers = extract_correct_answers(source_result)
             source_wrong = extract_wrong_answers(source_result)
-            if ignore_known:
-                print(
-                    f"Источник ответов: попытка {source.get('attempt_id')} "
-                    "(верные ответы игнорируются, все задания решает LLM)."
-                )
-            else:
-                print(
-                    "Источник ответов: попытка "
-                    f"{source.get('attempt_id')} "
-                    f"({source.get('got_score')}/{source.get('max_score')}), "
-                    f"верных ответов: {len(source_answers)}."
-                )
+            print(
+                "Источник ответов: попытка "
+                f"{source.get('attempt_id')} "
+                f"({source.get('got_score')}/{source.get('max_score')}), "
+                f"верных ответов: {len(source_answers)}."
+            )
             if source_wrong:
                 print(
                     "Неверных ответов в источнике: "
-                    f"{len(source_wrong)} — передам их LLM как подсказку."
+                    f"{len(source_wrong)} — учту их в промпте для внешней "
+                    "нейросети."
                 )
         else:
             print(
@@ -3606,19 +3510,12 @@ def run_auto(
     known = load_answer_bank(ANSWER_BANK_PATH)
     known.update(source_answers)
 
-    if answers_file and not ignore_known:
+    if answers_file:
         explicit = load_answer_bank(Path(answers_file).expanduser())
         known.update(explicit)
         print(
             f"Дополнительный файл ответов: {answers_file} "
             f"({len(explicit)} шт.)."
-        )
-
-    if ignore_known:
-        known = {}
-        source_answers = {}
-        print(
-            "Известные ответы игнорируются — все задания будет решать LLM."
         )
 
     if attempt is None:
@@ -3644,8 +3541,28 @@ def run_auto(
         raise CdzError("В попытке нет заданий.")
     ensure_task_numbers(task_numbers, len(tasks))
 
-    def show_summary() -> None:
-        print_first_task_summary(tasks, known, already_answered)
+    subject = subject_hint or (item.subject if item else "")
+    title = title_hint or (item.title if item else "")
+
+    def show_final_summary() -> None:
+        print_first_task_summary(
+            tasks, known, already_answered, text_answers=text_answers
+        )
+        unresolved_for_prompt = [
+            task
+            for number, (_group, task) in enumerate(tasks, start=1)
+            if (task_numbers is None or number in task_numbers)
+            and str(task.get("id")) not in already_answered
+            and str(task.get("id")) not in known
+        ]
+        if unresolved_for_prompt:
+            print_and_save_external_prompt(
+                unresolved_for_prompt,
+                challenge_id=challenge_id,
+                subject=subject,
+                title=title,
+                wrong_answers=wrong_known,
+            )
 
     pending_tasks = [
         task
@@ -3654,11 +3571,8 @@ def run_auto(
         and str(task.get("id")) not in already_answered
     ]
 
-    subject = subject_hint or (item.subject if item else "")
-    title = title_hint or (item.title if item else "")
-
     challenge_info: dict[str, Any] = {}
-    if challenge_id and not ignore_known and pending_tasks:
+    if challenge_id and pending_tasks:
         missing_before_platform = [
             task
             for task in pending_tasks
@@ -3701,10 +3615,9 @@ def run_auto(
     task_ids = [str(task.get("id")) for _group, task in tasks]
     known_count = sum(1 for task_id in task_ids if task_id in known)
     wrong_count = sum(1 for task_id in task_ids if wrong_known.get(task_id))
-    llm_state = "включена" if llm else "выключена"
     print(
         f"\nЗаданий: {len(tasks)}; известных ответов: {known_count}; "
-        f"прошлых ошибок: {wrong_count}; LLM: {llm_state}."
+        f"прошлых ошибок: {wrong_count}."
     )
     if task_numbers is not None:
         print(
@@ -3713,38 +3626,24 @@ def run_auto(
             f"к выполнению: {len(pending_tasks)}."
         )
 
-    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
-
     unresolved_tasks = [
-        task
-        for task in pending_tasks
-        if str(task.get("id")) not in known
+        task for task in pending_tasks if str(task.get("id")) not in known
     ]
     if unresolved_tasks:
-        action = choose_unknown_action(
-            on_unknown=on_unknown,
-            llm_available=llm is not None,
-            remaining=len(unresolved_tasks),
+        print(
+            f"Без готового ответа заданий: {len(unresolved_tasks)} — "
+            "в конце будет выведен промт для внешней нейросети."
         )
-        if action == "prompt":
-            if challenge_id and not title:
-                challenge_info = (
-                    get_challenge_info(session, auth, challenge_id) or {}
-                )
-                title = str(challenge_info.get("title") or "")
-            external = ask_external_answers(
-                unresolved_tasks,
-                challenge_id=challenge_id,
-                subject=subject,
-                title=title,
-                wrong_answers=wrong_known,
-            )
-            if external:
-                known.update(external)
-            # Пользователь явно выбрал внешнюю нейросеть — LLM не подключаем.
-            llm = None
-        elif action == "skip":
-            llm = None
+    logger.info(
+        "Автопрохождение: challenge_id=%s, заданий=%s, к выполнению=%s, "
+        "неизвестно=%s",
+        challenge_id,
+        len(tasks),
+        len(pending_tasks),
+        len(unresolved_tasks),
+    )
+
+    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
 
     slots, _deadline, total_seconds = build_pacing_schedule(
         attempt,
@@ -3786,40 +3685,6 @@ def run_auto(
             continue
 
         payload = known.get(task_id)
-        if not payload and llm:
-            print("\n🤖 Решаю через LLM...")
-            try:
-                solution = solve_task_with_llm(
-                    session,
-                    auth,
-                    llm,
-                    task,
-                    subject=subject,
-                    title=title,
-                    wrong_answers=wrong_known.get(task_id),
-                    debug=debug_llm,
-                )
-            except LlmQuotaExceeded:
-                raise
-            except CdzError as exc:
-                print(f"\n⚠ LLM: {exc}")
-                solution = None
-
-            if solution:
-                candidate, confidence, reasoning = solution
-                if reasoning:
-                    print(f"LLM: {reasoning[:700]}")
-                print(
-                    f"LLM уверенность: {confidence:.0%} "
-                    f"(порог {min_confidence:.0%})."
-                )
-                if confidence >= min_confidence:
-                    payload = candidate
-                else:
-                    print(
-                        "⚠ Уверенность ниже порога — ответ не отправляю."
-                    )
-
         if not payload:
             print("\n✗ Ответ для этого задания неизвестен — пропускаю.")
             skipped += 1
@@ -3850,7 +3715,7 @@ def run_auto(
             f"пропущено {skipped}, с ошибкой {failed}."
         )
         print("Режим dry-run: попытка не создавалась и ничего не отправлено.")
-        show_summary()
+        show_final_summary()
         return
 
     answered_total = sum(
@@ -3861,6 +3726,15 @@ def run_auto(
         f"Итог: отправлено {submitted}, пропущено {skipped}, "
         f"с ошибкой {failed}; решено {answered_total} из {len(tasks)}."
     )
+    logger.info(
+        "Итог auto: отправлено=%s, пропущено=%s, ошибок=%s, "
+        "решено=%s/%s",
+        submitted,
+        skipped,
+        failed,
+        answered_total,
+        len(tasks),
+    )
 
     if not all_answered:
         print(
@@ -3868,7 +3742,7 @@ def run_auto(
             "Чтобы не завершать ЦДЗ частично, попытка оставлена открытой."
         )
         if complete_mode != "yes":
-            show_summary()
+            show_final_summary()
             return
         print("Завершение включено явно через --complete yes.")
 
@@ -3887,7 +3761,7 @@ def run_auto(
                 "Открыть ЦДЗ: "
                 f"{UCHEBNIK_BASE}/exam/challenge/{challenge_id}"
             )
-        show_summary()
+        show_final_summary()
         return
 
     if not challenge_id:
@@ -3895,13 +3769,13 @@ def run_auto(
             "⚠ Неизвестен challenge_id — не могу завершить попытку. "
             "Заверши ЦДЗ вручную на сайте."
         )
-        show_summary()
+        show_final_summary()
         return
 
     print("\nЗавершаю попытку...")
     result = complete_attempt(session, auth, challenge_id)
     if result is None:
-        show_summary()
+        show_final_summary()
         return
     print("✓ Попытка завершена.")
     if result:
@@ -3941,7 +3815,7 @@ def run_auto(
                 f"(+{len(actual_wrong)})."
             )
 
-    show_summary()
+    show_final_summary()
 
 
 # ---------------------------------------------------------------------------
@@ -3994,8 +3868,6 @@ def fetch_library_materials(
     per_page: int = 20,
 ) -> dict[str, Any]:
     """Поиск материалов в библиотеке МЭШ."""
-    headers = test_headers(auth)
-    headers["X-Mes-Subsystem"] = "library"
     params: dict[str, Any] = {"page": page, "per_page": per_page}
     if grade is not None:
         params["class_level_ids"] = str(grade)
@@ -4006,9 +3878,18 @@ def fetch_library_materials(
     if search:
         params["search"] = search
 
-    resp = session.get(
-        LIBRARY_SEARCH_URL, headers=headers, params=params, timeout=60
-    )
+    def request() -> requests.Response:
+        headers = test_headers(auth)
+        headers["X-Mes-Subsystem"] = "library"
+        return session.get(
+            LIBRARY_SEARCH_URL, headers=headers, params=params, timeout=60
+        )
+
+    ensure_uchebnik_token(session, auth)
+    resp = request()
+    if resp.status_code == 401:
+        refresh_uchebnik_session(session, auth)
+        resp = request()
     check_response(resp, "Поиск в библиотеке МЭШ")
     try:
         return resp.json()
@@ -4197,6 +4078,13 @@ def cmd_solve(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         complete_mode=args.complete,
         task_numbers=task_numbers,
+        text_answers=args.text_answers,
+        subject_hint=(
+            item.subject if item else str(meta.get("subject") or "")
+        ),
+        title_hint=(
+            item.title if item else str(meta.get("title") or "")
+        ),
     )
     return 0
 
@@ -4276,58 +4164,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
     if auth is None:
         auth = authenticate_uchebnik(session, cfg)
 
-    llm: LlmConfig | None = None
-    if args.solver != "off":
-        try:
-            llm = load_llm_config(
-                model=args.llm_model,
-                base_url=args.llm_base_url,
-                send_images=False if args.no_llm_images else None,
-            )
-        except CdzError as exc:
-            if args.solver == "llm":
-                raise
-            print(f"\n⚠ LLM не настроена: {exc}")
-        if llm:
-            images_state = "вкл" if llm.send_images else "выкл"
-            print(
-                f"\nLLM: {llm.model} ({llm.base_url}); "
-                f"изображения: {images_state}."
-            )
-        elif args.solver == "llm":
-            raise CdzError(
-                "LLM не настроена. Добавь в .env для Cloudflare Workers AI:\n"
-                "  LLM_API_KEY=токен_API\n"
-                "  LLM_ACCOUNT_ID=id_аккаунта\n"
-                "  LLM_BASE_URL=https://api.cloudflare.com/client/v4/"
-                "accounts/{account_id}/ai/v1\n"
-                f"  LLM_MODEL={CLOUDFLARE_LLM_MODEL}\n"
-                "Токен: https://dash.cloudflare.com/profile/api-tokens\n"
-                "Account ID: https://dash.cloudflare.com (справа)"
-            )
-        else:
-            print(
-                "\nLLM не настроена (нет LLM_API_KEY) — "
-                "работаю только по банку и завершённым попыткам."
-            )
-
-    if not 0.0 <= args.min_confidence <= 1.0:
-        raise CdzError("--min-confidence должен быть от 0 до 1.")
     if args.duration < 0:
         raise CdzError("--duration не может быть отрицательным.")
     if args.duration_jitter < 0:
         raise CdzError("--duration-jitter не может быть отрицательным.")
-
-    if args.ignore_known and llm is None:
-        raise CdzError(
-            "--ignore-known требует настроенной LLM: укажи --solver llm "
-            "и заполни LLM_API_KEY в .env."
-        )
-    if args.on_unknown == "llm" and llm is None:
-        raise CdzError(
-            "--on-unknown llm требует настроенной LLM: укажи --solver llm "
-            "и заполни LLM_API_KEY в .env."
-        )
 
     run_auto(
         session,
@@ -4340,14 +4180,9 @@ def cmd_auto(args: argparse.Namespace) -> int:
         already_answered=already_answered,
         source_attempt_id=args.source_attempt,
         answers_file=args.answers,
-        ignore_known=args.ignore_known,
         dry_run=args.dry_run,
         complete_mode=args.complete,
         save_answers=not args.no_save_answers,
-        llm=llm,
-        min_confidence=args.min_confidence,
-        debug_llm=args.debug_llm,
-        on_unknown=args.on_unknown,
         platform=not args.no_platform,
         duration_minutes=args.duration,
         duration_jitter_minutes=args.duration_jitter,
@@ -4358,29 +4193,8 @@ def cmd_auto(args: argparse.Namespace) -> int:
             item.subject if item else str(meta.get("subject") or "")
         ),
         task_numbers=task_numbers,
+        text_answers=args.text_answers,
     )
-    return 0
-
-
-def cmd_llm_check(args: argparse.Namespace) -> int:
-    cfg = load_llm_config(
-        model=args.llm_model, base_url=args.llm_base_url, send_images=False
-    )
-    if not cfg:
-        raise CdzError(
-            "LLM не настроена. Заполни LLM_API_KEY и LLM_ACCOUNT_ID в .env."
-        )
-    print(f"LLM: {cfg.model}")
-    print(f"Endpoint: {cfg.base_url}")
-    print("Отправляю тестовый запрос...")
-    text = llm_chat(
-        cfg,
-        [{"role": "user", "content": "Ответь ровно одним словом: работает"}],
-        max_tokens=50,
-        temperature=0.0,
-        debug=args.debug_llm,
-    )
-    print("Ответ LLM:", text)
     return 0
 
 
@@ -4397,12 +4211,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cdz.py solve --index 3\n"
             "  python cdz.py solve --attempt-file attempts/attempt_....json\n"
             "  python cdz.py auto --date 2026-11-19 --index 1\n"
+            "  python cdz.py auto --index 1 --tasks 2-4,7 --text-answers\n"
             "  python cdz.py auto --index 1 --source-attempt 423744210\n"
-            "  python cdz.py auto --index 1 --solver llm\n"
             "  python cdz.py auto --index 1 --duration 15 --duration-jitter 3\n"
-            "  python cdz.py auto --index 1 --on-unknown prompt\n"
             "  python cdz.py auto --index 1 --dry-run\n"
-            "  python cdz.py llm-check\n"
             "  python cdz.py show attempts/attempt_....json\n"
         ),
     )
@@ -4430,9 +4242,35 @@ def build_parser() -> argparse.ArgumentParser:
             help="сколько уроков запрашивать параллельно (по умолчанию 12)",
         )
 
+    def add_logging_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--log-level",
+            type=str.upper,
+            choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+            default="INFO",
+            help="уровень записи в logs/cdz.log (по умолчанию INFO)",
+        )
+        subparser.add_argument(
+            "--log-file",
+            help="путь к файлу логов (по умолчанию logs/cdz.log)",
+        )
+
+    def add_text_answers_arg(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--text-answers",
+            "--answers-text",
+            dest="text_answers",
+            action="store_true",
+            help=(
+                "в итоговой сводке показывать текст вариантов вместо "
+                "их номеров"
+            ),
+        )
+
     library_parser = subparsers.add_parser(
         "library", help="найти материалы в библиотеке МЭШ (например, ЦДЗ)"
     )
+    add_logging_args(library_parser)
     library_parser.add_argument(
         "--grade", type=int, help="класс, например 10"
     )
@@ -4460,6 +4298,7 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser = subparsers.add_parser(
         "list", help="показать список доступных ЦДЗ"
     )
+    add_logging_args(list_parser)
     add_period_args(list_parser)
     list_parser.add_argument(
         "--json", action="store_true", help="вывести список в JSON"
@@ -4469,7 +4308,9 @@ def build_parser() -> argparse.ArgumentParser:
     solve_parser = subparsers.add_parser(
         "solve", help="запустить ЦДЗ и ввести ответы вручную"
     )
+    add_logging_args(solve_parser)
     add_period_args(solve_parser)
+    add_text_answers_arg(solve_parser)
     solve_parser.add_argument(
         "--index",
         type=int,
@@ -4524,7 +4365,9 @@ def build_parser() -> argparse.ArgumentParser:
         aliases=["autosolve"],
         help="пройти ЦДЗ автоматически по известным правильным ответам",
     )
+    add_logging_args(auto_parser)
     add_period_args(auto_parser)
+    add_text_answers_arg(auto_parser)
     auto_parser.add_argument(
         "--index",
         type=int,
@@ -4571,15 +4414,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="не пропускать задания, ответы на которые уже были отправлены",
     )
     auto_parser.add_argument(
-        "--ignore-known",
-        dest="ignore_known",
-        action="store_true",
-        help=(
-            "не использовать банк и попытки-источники: все задания "
-            "решать через LLM (для проверки)"
-        ),
-    )
-    auto_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="подобрать ответы и показать их, но ничего не отправлять",
@@ -4598,53 +4432,6 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_save_answers",
         action="store_true",
         help="не пополнять банк ответов answers/task_answers.json",
-    )
-    auto_parser.add_argument(
-        "--solver",
-        choices=("auto", "off", "llm"),
-        default="auto",
-        help=(
-            "чем решать неизвестные задания: auto — LLM, если настроена, "
-            "off — только банк, llm — требовать LLM (по умолчанию auto)"
-        ),
-    )
-    auto_parser.add_argument(
-        "--min-confidence",
-        type=float,
-        default=0.6,
-        help="минимальная уверенность LLM для отправки ответа (0..1)",
-    )
-    auto_parser.add_argument(
-        "--llm-model",
-        help=(
-            "модель LLM (по умолчанию из LLM_MODEL; для Cloudflare — "
-            f"{CLOUDFLARE_LLM_MODEL})"
-        ),
-    )
-    auto_parser.add_argument(
-        "--llm-base-url",
-        help="OpenAI-совместимый base URL LLM (по умолчанию из LLM_BASE_URL)",
-    )
-    auto_parser.add_argument(
-        "--no-llm-images",
-        dest="no_llm_images",
-        action="store_true",
-        help="не отправлять изображения в LLM (для текстовых моделей)",
-    )
-    auto_parser.add_argument(
-        "--debug-llm",
-        action="store_true",
-        help="показывать сырые запросы и ответы LLM",
-    )
-    auto_parser.add_argument(
-        "--on-unknown",
-        choices=("ask", "llm", "prompt", "skip"),
-        default="ask",
-        help=(
-            "что делать с заданиями без готового ответа: ask — спросить "
-            "(по умолчанию), llm — решать через LLM, prompt — выдать промт "
-            "для внешней нейросети, skip — пропустить"
-        ),
     )
     auto_parser.add_argument(
         "--no-platform",
@@ -4672,26 +4459,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     auto_parser.set_defaults(func=cmd_auto)
 
-    llm_check_parser = subparsers.add_parser(
-        "llm-check",
-        help="проверить настройки LLM и отправить тестовый запрос",
-    )
-    llm_check_parser.add_argument(
-        "--llm-model", help="переопределить модель"
-    )
-    llm_check_parser.add_argument(
-        "--llm-base-url", help="переопределить base URL"
-    )
-    llm_check_parser.add_argument(
-        "--debug-llm",
-        action="store_true",
-        help="показать сырой ответ LLM",
-    )
-    llm_check_parser.set_defaults(func=cmd_llm_check)
-
     show_parser = subparsers.add_parser(
         "show", help="показать задания из сохранённой попытки"
     )
+    add_logging_args(show_parser)
     show_parser.add_argument("file", help="путь к JSON попытки")
     show_parser.set_defaults(func=cmd_show)
 
@@ -4699,17 +4470,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    configure_console()
     parser = build_parser()
     args = parser.parse_args()
+    setup_logging(
+        getattr(args, "log_level", "INFO"),
+        getattr(args, "log_file", None),
+    )
+    logger.info("Запуск команды: %s", args.command)
     try:
         return int(args.func(args) or 0)
     except KeyboardInterrupt:
+        logger.warning("Остановлено пользователем")
         print("\nВыход.")
         return 130
     except CdzError as exc:
+        logger.error("Ошибка: %s", exc)
         print(f"\nОшибка: {exc}", file=sys.stderr)
         return 1
     except requests.RequestException as exc:
+        logger.error("Сетевая ошибка: %s", exc)
         print(f"\nСетевая ошибка: {exc}", file=sys.stderr)
         return 1
 

@@ -14,5 +14,6 @@ answers/
 task1.html
 
 *.log
+logs/
 .idea/
 .vscode/
