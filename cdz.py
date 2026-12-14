@@ -54,7 +54,19 @@ from typing import Any, Iterable
 import requests
 from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent
+
+def _resolve_root() -> Path:
+    """Каталог для .env, ответов и попыток.
+
+    В собранном PyInstaller-приложении файлы должны лежать рядом с
+    исполняемым файлом, а не во временной папке распаковки.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
@@ -186,6 +198,8 @@ def configure_console() -> None:
 def setup_logging(
     level: str = "INFO",
     log_file: str | Path | None = None,
+    *,
+    console: bool = True,
 ) -> None:
     """Настроить файл логов и краткий вывод предупреждений в консоль."""
     log_path = Path(log_file).expanduser() if log_file else DEFAULT_LOG_FILE
@@ -214,14 +228,17 @@ def setup_logging(
     )
     root.addHandler(file_handler)
 
-    console_handler = logging.StreamHandler(sys.stderr)
-    console_handler.setLevel(
-        logging.DEBUG if numeric_level <= logging.DEBUG else logging.WARNING
-    )
-    console_handler.setFormatter(
-        logging.Formatter("%(levelname)s: %(message)s")
-    )
-    root.addHandler(console_handler)
+    if console and sys.stderr is not None:
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setLevel(
+            logging.DEBUG
+            if numeric_level <= logging.DEBUG
+            else logging.WARNING
+        )
+        console_handler.setFormatter(
+            logging.Formatter("%(levelname)s: %(message)s")
+        )
+        root.addHandler(console_handler)
     logger.debug("Логирование включено: %s (%s)", log_path, level.upper())
 
 
@@ -2825,7 +2842,7 @@ def print_first_task_summary(
             )
         else:
             answer_text = "неизвестен"
-        print(f"  {number}. [id {task_id}] {answer_text}")
+        print(f"  {number}. {answer_text}")
 
 
 def _external_option_line(option: dict[str, Any], index: int) -> str:

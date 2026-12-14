@@ -17,3 +17,7 @@ task1.html
 logs/
 .idea/
 .vscode/
+
+build/
+dist/
+*.spec
