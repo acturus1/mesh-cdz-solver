@@ -28,9 +28,13 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
+    QIcon,
+    QPainter,
     QPalette,
+    QPixmap,
     QTextCursor,
 )
 from PySide6.QtWidgets import (
@@ -52,12 +56,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
     QSplitter,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -400,6 +406,27 @@ QPushButton#PrimaryButton:disabled {
 }
 QPushButton#DangerButton { color: $danger; border-color: $danger; }
 QPushButton#DangerButton:hover { background: $danger_soft; }
+QPushButton#FinishButton {
+    color: $danger;
+    border: 2px solid $danger;
+    font-weight: 700;
+}
+QPushButton#FinishButton:hover { background: $danger_soft; }
+QPushButton#FinishButton:disabled {
+    color: $disabled;
+    border: 2px solid $border;
+    background: $disabled_bg;
+}
+QPushButton:checked {
+    background: $accent_soft;
+    border-color: $accent;
+    color: $accent;
+}
+QFrame#Separator {
+    background: $border;
+    border: none;
+    max-height: 1px;
+}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {
     background: $input;
     color: $text;
@@ -543,6 +570,254 @@ class ProcessJob:
     finished_at: float | None = None
     result: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def title(self) -> str:
+        return f"{self.item.subject} — {self.item.title}"
+
+
+def process_job_mode_text(job: ProcessJob) -> str:
+    if job.options.get("dry_run"):
+        base = "Dry-run"
+    else:
+        mode = str(job.options.get("complete_mode") or "auto")
+        base = f"Авто · {mode}"
+    if isinstance(job.options.get("existing_attempt"), dict):
+        return f"{base} · текущая попытка"
+    return base
+
+
+def process_status_text(
+    job: ProcessJob, colors: dict[str, str]
+) -> tuple[str, str]:
+    if job.status == "queued":
+        return "В очереди", colors["muted"]
+    if job.status == "running":
+        return "Выполняется", colors["accent"]
+    if job.status == "done":
+        return "Готово", colors["success"]
+    if job.status == "error":
+        return "Ошибка", colors["danger"]
+    if job.status == "cancelled":
+        return "Отменён", colors["muted"]
+    return job.status, colors["muted"]
+
+
+def format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def build_app_icon() -> QIcon:
+    """Нарисовать простую иконку приложения и трея без файлов ресурсов."""
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#2563eb"))
+    painter.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    painter.setPen(QColor("#ffffff"))
+    font = QFont()
+    font.setBold(True)
+    font.setPixelSize(34)
+    painter.setFont(font)
+    painter.drawText(
+        pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "Ц"
+    )
+    painter.end()
+    return QIcon(pixmap)
+
+
+class ProcessWindow(QMainWindow):
+    """Отдельное окно одного фонового ЦДЗ."""
+
+    open_attempt_requested = Signal(int)
+    retry_requested = Signal(int)
+    cancel_requested = Signal(int)
+    show_main_requested = Signal()
+
+    def __init__(
+        self, job: ProcessJob, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.job = job
+        self.job_id = job.job_id
+        self.setMinimumSize(680, 500)
+        self.resize(860, 620)
+        self.setWindowIcon(build_app_icon())
+
+        central = QWidget(self)
+        central.setObjectName("Central")
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        header = QFrame()
+        header.setObjectName("Header")
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(16, 12, 16, 12)
+        header_layout.setSpacing(4)
+
+        top_row = QHBoxLayout()
+        self.title_label = QLabel("")
+        self.title_label.setObjectName("CardTitle")
+        self.title_label.setWordWrap(True)
+        top_row.addWidget(self.title_label, 1)
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("TokenChip")
+        top_row.addWidget(self.status_label)
+        header_layout.addLayout(top_row)
+
+        self.meta_label = QLabel("")
+        self.meta_label.setObjectName("Hint")
+        self.meta_label.setWordWrap(True)
+        header_layout.addWidget(self.meta_label)
+
+        self.stage_label = QLabel("")
+        self.stage_label.setWordWrap(True)
+        header_layout.addWidget(self.stage_label)
+        layout.addWidget(header)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedHeight(10)
+        layout.addWidget(self.progress)
+
+        self.log_edit = QPlainTextEdit()
+        self.log_edit.setReadOnly(True)
+        self.log_edit.setFont(QFont("monospace", 9))
+        self.log_edit.setPlaceholderText("Журнал фоновой задачи…")
+        layout.addWidget(self.log_edit, 1)
+
+        buttons = QHBoxLayout()
+        self.open_attempt_btn = QPushButton("Открыть попытку")
+        self.open_attempt_btn.setObjectName("PrimaryButton")
+        self.open_attempt_btn.clicked.connect(
+            lambda: self.open_attempt_requested.emit(self.job_id)
+        )
+        buttons.addWidget(self.open_attempt_btn)
+        self.retry_btn = QPushButton("Повторить")
+        self.retry_btn.clicked.connect(
+            lambda: self.retry_requested.emit(self.job_id)
+        )
+        buttons.addWidget(self.retry_btn)
+        self.cancel_btn = QPushButton("Убрать из очереди")
+        self.cancel_btn.clicked.connect(
+            lambda: self.cancel_requested.emit(self.job_id)
+        )
+        buttons.addWidget(self.cancel_btn)
+        self.main_btn = QPushButton("Главное окно")
+        self.main_btn.clicked.connect(self.show_main_requested.emit)
+        buttons.addWidget(self.main_btn)
+        buttons.addStretch(1)
+        self.hide_btn = QPushButton("Скрыть окно")
+        self.hide_btn.setToolTip(
+            "Задача останется в фоне и не пропадёт из трея."
+        )
+        self.hide_btn.clicked.connect(self.hide)
+        buttons.addWidget(self.hide_btn)
+        layout.addLayout(buttons)
+
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.setInterval(1000)
+        self.elapsed_timer.timeout.connect(self._update_elapsed_label)
+        self.refresh(job)
+
+    def append_log(self, text: str) -> None:
+        if not text:
+            return
+        cursor = self.log_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.log_edit.setTextCursor(cursor)
+        self.log_edit.insertPlainText(text)
+        self.log_edit.ensureCursorVisible()
+
+    def set_log(self, text: str) -> None:
+        if self.log_edit.toPlainText() == text:
+            return
+        self.log_edit.setPlainText(text)
+        cursor = self.log_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.log_edit.setTextCursor(cursor)
+        self.log_edit.ensureCursorVisible()
+
+    def _update_elapsed_label(self) -> None:
+        job = self.job
+        meta = f"Режим: {process_job_mode_text(job)}"
+        if job.started_at is not None:
+            end = job.finished_at or time.monotonic()
+            meta += f" · Время: {format_elapsed(end - job.started_at)}"
+        self.meta_label.setText(meta)
+
+    def refresh(
+        self,
+        job: ProcessJob | None = None,
+        colors: dict[str, str] | None = None,
+    ) -> None:
+        if job is not None:
+            self.job = job
+            self.job_id = job.job_id
+        job = self.job
+        colors = colors or LIGHT_COLORS
+        self.setWindowTitle(
+            f"ЦДЗ · {job.item.subject} — {job.item.title}"
+        )
+        self.title_label.setText(job.title)
+        status_text, status_color = process_status_text(job, colors)
+        self.status_label.setText(status_text)
+        self.status_label.setStyleSheet(
+            f"color: {status_color}; background: {colors['accent_soft']}; "
+            f"border: 1px solid {colors['border_strong']}; "
+            "border-radius: 9px; padding: 6px 12px; font-weight: 700;"
+        )
+        stage = job.stage or ""
+        if job.status == "error" and job.error:
+            stage = f"Ошибка: {job.error}"
+        self.stage_label.setText(stage)
+        stage_color = (
+            colors["danger"] if job.status == "error" else colors["muted"]
+        )
+        self.stage_label.setStyleSheet(f"color: {stage_color};")
+        self._update_elapsed_label()
+
+        current = self.log_edit.toPlainText()
+        if job.log != current:
+            if job.log.startswith(current):
+                self.append_log(job.log[len(current):])
+            else:
+                self.set_log(job.log)
+
+        self.open_attempt_btn.setEnabled(
+            job.save_path is not None and job.save_path.exists()
+        )
+        if job.save_path is not None:
+            self.open_attempt_btn.setToolTip(str(job.save_path))
+        else:
+            self.open_attempt_btn.setToolTip(
+                "Сохранённой попытки пока нет (Dry-run или ошибка)."
+            )
+        finished = job.status in {"done", "error", "cancelled"}
+        self.retry_btn.setVisible(finished)
+        self.retry_btn.setEnabled(finished)
+        self.cancel_btn.setVisible(job.status == "queued")
+        self.cancel_btn.setEnabled(job.status == "queued")
+        self.progress.setVisible(job.status in {"queued", "running"})
+        if job.status in {"queued", "running"}:
+            if not self.elapsed_timer.isActive():
+                self.elapsed_timer.start()
+        else:
+            self.elapsed_timer.stop()
+
+    def closeEvent(self, event: Any) -> None:
+        # Окно можно закрыть, а задача продолжит работу в фоне.
+        event.ignore()
+        self.hide()
+
 
 def qdate_to_date(value: QDate) -> date:
     return date(value.year(), value.month(), value.day())
@@ -651,9 +926,17 @@ class SettingsDialog(QDialog):
         index = self.font_combo.findData(scale)
         self.font_combo.setCurrentIndex(index if index >= 0 else 0)
         appearance_form.addRow("Размер шрифта:", self.font_combo)
+
+        self.simple_mode_cb = QCheckBox(
+            "Простой режим — только главные действия и подсказки"
+        )
+        self.simple_mode_cb.setChecked(
+            settings.value("appearance/simple_mode", True, type=bool)
+        )
+        appearance_form.addRow("", self.simple_mode_cb)
         layout.addWidget(appearance_group)
 
-        process_group = QGroupBox("Процессы")
+        process_group = QGroupBox("Фоновые задачи")
         process_form = QFormLayout(process_group)
         process_form.setContentsMargins(0, 0, 0, 0)
 
@@ -826,6 +1109,9 @@ class SettingsDialog(QDialog):
             float(self.font_combo.currentData()),
         )
         settings.setValue(
+            "appearance/simple_mode", self.simple_mode_cb.isChecked()
+        )
+        settings.setValue(
             "processes/max_parallel", int(self.parallel_spin.value())
         )
         settings.setValue(
@@ -865,17 +1151,26 @@ class MainWindow(QMainWindow):
         self.current_prompt = ""
         self.worker: TaskThread | None = None
         self.busy = False
+        self.simple_mode = True
+        self.quitting = False
+        self._hidden_to_tray = False
+        self.app_icon = build_app_icon()
+        self.setWindowIcon(self.app_icon)
 
         self.process_jobs: list[ProcessJob] = []
         self.process_threads: dict[int, ProcessThread] = {}
+        self.process_windows: dict[int, ProcessWindow] = {}
         self.process_seq = 0
-        self.process_log_job_id: int | None = None
+        self.tray: QSystemTrayIcon | None = None
+        self.tray_menu: QMenu | None = None
         self._load_ui_settings()
 
         self._build_ui()
+        self._init_tray()
         self._apply_appearance()
+        self._apply_mode_visibility()
         self._refresh_token_status()
-        self._refresh_process_table()
+        self._refresh_process_ui()
         self._update_controls()
 
         self.progress_timer = QTimer(self)
@@ -893,6 +1188,9 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self.font_scale = 1.0
         self.font_scale = min(1.5, max(0.85, self.font_scale))
+        self.simple_mode = settings.value(
+            "appearance/simple_mode", True, type=bool
+        )
         try:
             self.max_parallel = int(
                 settings.value("processes/max_parallel", 2)
@@ -915,6 +1213,10 @@ class MainWindow(QMainWindow):
             app.setStyleSheet(render_stylesheet(self.theme))
         self.colors = theme_colors(self.theme)
         self._refresh_token_status()
+        for job_id in list(getattr(self, "process_windows", {})):
+            job = self._job_by_id(job_id)
+            if job is not None:
+                self.process_windows[job_id].refresh(job, self.colors)
 
     # ------------------------------------------------------------------
     # Построение интерфейса
@@ -966,6 +1268,16 @@ class MainWindow(QMainWindow):
         self.token_link_btn = QPushButton("Ссылка для токена")
         self.token_link_btn.clicked.connect(self.open_token_link)
         header_layout.addWidget(self.token_link_btn)
+
+        self.simple_mode_btn = QPushButton("Простой режим")
+        self.simple_mode_btn.setCheckable(True)
+        self.simple_mode_btn.setChecked(self.simple_mode)
+        self.simple_mode_btn.setToolTip(
+            "Простой режим: только главные действия и подсказки.\n"
+            "Нажми, чтобы показать расширенные настройки."
+        )
+        self.simple_mode_btn.toggled.connect(self.on_simple_mode_toggled)
+        header_layout.addWidget(self.simple_mode_btn)
 
         self.settings_btn = QPushButton("Настройки")
         self.settings_btn.setObjectName("PrimaryButton")
@@ -1062,19 +1374,26 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(self.selected_progress_label)
 
         left_buttons = QHBoxLayout()
-        self.start_attempt_btn = QPushButton("Начать попытку")
+        self.start_attempt_btn = QPushButton("Начать вручную")
         self.start_attempt_btn.setObjectName("PrimaryButton")
+        self.start_attempt_btn.setToolTip(
+            "Создать новую попытку и открыть её задания для ручных ответов."
+        )
         self.start_attempt_btn.clicked.connect(self.on_start_attempt)
         left_buttons.addWidget(self.start_attempt_btn)
         self.open_attempt_btn = QPushButton("Открыть…")
+        self.open_attempt_btn.setToolTip(
+            "Открыть сохранённую попытку из папки attempts/."
+        )
         self.open_attempt_btn.clicked.connect(self.on_open_attempt_file)
         left_buttons.addWidget(self.open_attempt_btn)
         self.refresh_progress_btn = QPushButton("Обновить баллы")
         self.refresh_progress_btn.clicked.connect(self.on_load_progress)
         left_buttons.addWidget(self.refresh_progress_btn)
-        self.add_process_btn = QPushButton("В процессы")
+        self.add_process_btn = QPushButton("Запустить в фоне")
         self.add_process_btn.setToolTip(
-            "Добавить выбранные ЦДЗ в очередь фоновых процессов"
+            "Запустить выбранные ЦДЗ в фоне: иконка со списком задач "
+            "появится в системном трее."
         )
         self.add_process_btn.clicked.connect(self.on_add_processes)
         left_buttons.addWidget(self.add_process_btn)
@@ -1094,7 +1413,9 @@ class MainWindow(QMainWindow):
         )
         right_layout.addWidget(self.attempt_label)
 
-        self.auto_group = QGroupBox("Автоматическое прохождение")
+        self.auto_group = QGroupBox(
+            "Автоматическое прохождение (в фоне)"
+        )
         auto_layout = QVBoxLayout(self.auto_group)
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
@@ -1162,17 +1483,29 @@ class MainWindow(QMainWindow):
         auto_layout.addLayout(options_row)
 
         auto_buttons = QHBoxLayout()
-        self.run_auto_btn = QPushButton("Запустить auto")
+        self.run_auto_btn = QPushButton("Запустить auto в фоне")
         self.run_auto_btn.setObjectName("PrimaryButton")
         self.run_auto_btn.setDefault(True)
+        self.run_auto_btn.setToolTip(
+            "Запустить auto-прохождение открытой попытки в фоне. "
+            "Ход выполнения будет в отдельном окне и в трее."
+        )
         self.run_auto_btn.clicked.connect(self.on_run_auto)
         auto_buttons.addWidget(self.run_auto_btn)
-        self.complete_btn = QPushButton("Завершить попытку")
+        self.complete_btn = QPushButton("Завершить тест")
+        self.complete_btn.setObjectName("FinishButton")
+        self.complete_btn.setMinimumHeight(36)
+        self.complete_btn.setToolTip(
+            "Завершить открытую попытку и отправить её на проверку."
+        )
         self.complete_btn.clicked.connect(self.on_complete_attempt)
         auto_buttons.addWidget(self.complete_btn)
         auto_buttons.addStretch(1)
         auto_layout.addLayout(auto_buttons)
         right_layout.addWidget(self.auto_group)
+
+        self.simple_panel = self._build_simple_panel()
+        right_layout.addWidget(self.simple_panel, 1)
 
         # Группа ручного ответа и список заданий.
         self.manual_group = QGroupBox("Задания и ручной ответ")
@@ -1240,7 +1573,6 @@ class MainWindow(QMainWindow):
         self.hint_text.setTextFormat(Qt.TextFormat.RichText)
         hint_layout.addWidget(self.hint_text)
         hint_layout.addStretch(1)
-        right_layout.addWidget(self.auto_group)
         right_layout.addWidget(self.hint_card, 1)
 
         top_splitter.addWidget(right_widget)
@@ -1250,13 +1582,12 @@ class MainWindow(QMainWindow):
 
         # --- Нижние вкладки ---
         self.output_tabs = QTabWidget()
-        self._build_process_tab()
         self.output_tabs.addTab(self.manual_group, "Задания")
         self._build_log_tabs()
         vertical_splitter.addWidget(self.output_tabs)
         vertical_splitter.setStretchFactor(0, 3)
         vertical_splitter.setStretchFactor(1, 2)
-        vertical_splitter.setSizes([520, 450])
+        vertical_splitter.setSizes([560, 420])
 
         # Индикатор выполнения в строке состояния.
         self.progress = QProgressBar()
@@ -1264,93 +1595,125 @@ class MainWindow(QMainWindow):
         self.progress.setFixedWidth(150)
         self.progress.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
-        self.process_status_label = QLabel("Процессы: 0")
+        self.process_status_label = QLabel("Фоновые задачи: нет")
         self.statusBar().addPermanentWidget(self.process_status_label)
+        self.background_btn = QPushButton("Открыть задачу")
+        self.background_btn.setToolTip(
+            "Открыть окно фоновой задачи (список также в системном трее)."
+        )
+        self.background_btn.clicked.connect(self.on_open_background_tasks)
+        self.background_btn.setVisible(False)
+        self.statusBar().addPermanentWidget(self.background_btn)
 
-    def _build_process_tab(self) -> None:
-        process_widget = QWidget()
-        process_layout = QVBoxLayout(process_widget)
-        process_layout.setContentsMargins(10, 10, 10, 10)
-        process_layout.setSpacing(8)
+    def _build_simple_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("Card")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(9)
 
-        toolbar = QHBoxLayout()
-        self.process_add_btn = QPushButton("Добавить выбранные")
-        self.process_add_btn.setObjectName("PrimaryButton")
-        self.process_add_btn.clicked.connect(self.on_add_processes)
-        toolbar.addWidget(self.process_add_btn)
-        self.process_remove_btn = QPushButton("Убрать из очереди")
-        self.process_remove_btn.clicked.connect(self.on_remove_process)
-        toolbar.addWidget(self.process_remove_btn)
-        self.process_retry_btn = QPushButton("Повторить")
-        self.process_retry_btn.clicked.connect(self.on_retry_process)
-        toolbar.addWidget(self.process_retry_btn)
-        self.process_open_btn = QPushButton("Открыть попытку")
-        self.process_open_btn.clicked.connect(self.on_open_process_attempt)
-        toolbar.addWidget(self.process_open_btn)
-        self.process_clear_btn = QPushButton("Очистить завершённые")
-        self.process_clear_btn.clicked.connect(self.on_clear_processes)
-        toolbar.addWidget(self.process_clear_btn)
-        toolbar.addStretch(1)
-        process_layout.addLayout(toolbar)
+        title = QLabel("Что делать?")
+        title.setObjectName("CardTitle")
+        layout.addWidget(title)
 
-        hint = QLabel(
-            "Можно запустить несколько ЦДЗ одновременно. "
-            "Реальные попытки создаются только без Dry-run; "
-            "уже запущенный процесс безопасно дождётся завершения."
-        )
-        hint.setObjectName("Hint")
-        hint.setWordWrap(True)
-        process_layout.addWidget(hint)
+        self.simple_step_label = QLabel("")
+        self.simple_step_label.setWordWrap(True)
+        self.simple_step_label.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self.simple_step_label)
 
-        process_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.process_table = QTableWidget(0, 6)
-        self.process_table.setHorizontalHeaderLabels(
-            ["№", "ЦДЗ", "Режим", "Статус", "Этап", "Время"]
+        self.simple_selection_label = QLabel("")
+        self.simple_selection_label.setObjectName("Hint")
+        self.simple_selection_label.setWordWrap(True)
+        self.simple_selection_label.setTextFormat(Qt.TextFormat.RichText)
+        self.simple_selection_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        self.process_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.process_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.process_table.setEditTriggers(
-            QAbstractItemView.EditTrigger.NoEditTriggers
-        )
-        self.process_table.setAlternatingRowColors(True)
-        self.process_table.verticalHeader().setVisible(False)
-        self.process_table.verticalHeader().setDefaultSectionSize(26)
-        process_header = self.process_table.horizontalHeader()
-        for column in (0, 2, 3, 5):
-            process_header.setSectionResizeMode(
-                column, QHeaderView.ResizeMode.ResizeToContents
-            )
-        process_header.setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch
-        )
-        process_header.setSectionResizeMode(
-            4, QHeaderView.ResizeMode.Interactive
-        )
-        self.process_table.setColumnWidth(4, 220)
-        self.process_table.itemSelectionChanged.connect(
-            self.on_process_selected
-        )
-        self.process_table.itemDoubleClicked.connect(
-            lambda *_: self.on_open_process_attempt()
-        )
-        process_splitter.addWidget(self.process_table)
+        layout.addWidget(self.simple_selection_label)
 
-        self.process_log = QPlainTextEdit()
-        self.process_log.setReadOnly(True)
-        self.process_log.setFont(QFont("monospace", 9))
-        self.process_log.setPlaceholderText(
-            "Выбери процесс, чтобы увидеть его журнал."
+        selected_buttons = QHBoxLayout()
+        self.simple_solve_btn = QPushButton("Решить автоматически")
+        self.simple_solve_btn.setObjectName("PrimaryButton")
+        self.simple_solve_btn.setMinimumHeight(38)
+        self.simple_solve_btn.setToolTip(
+            "Запустить выбранные ЦДЗ в фоне: будут созданы новые попытки "
+            "и подобраны ответы. Следить за задачами можно в трее."
         )
-        process_splitter.addWidget(self.process_log)
-        process_splitter.setStretchFactor(0, 3)
-        process_splitter.setStretchFactor(1, 2)
-        process_splitter.setSizes([780, 480])
-        process_layout.addWidget(process_splitter, 1)
-        self.output_tabs.addTab(process_widget, "Процессы")
+        self.simple_solve_btn.clicked.connect(self.on_add_processes)
+        selected_buttons.addWidget(self.simple_solve_btn)
+        self.simple_manual_btn = QPushButton("Начать вручную")
+        self.simple_manual_btn.setMinimumHeight(38)
+        self.simple_manual_btn.setToolTip(
+            "Создать новую попытку и открыть задания для ручных ответов."
+        )
+        self.simple_manual_btn.clicked.connect(self.on_start_attempt)
+        selected_buttons.addWidget(self.simple_manual_btn)
+        layout.addLayout(selected_buttons)
+
+        self.simple_open_saved_btn = QPushButton(
+            "Открыть сохранённую попытку…"
+        )
+        self.simple_open_saved_btn.clicked.connect(self.on_open_attempt_file)
+        layout.addWidget(self.simple_open_saved_btn)
+
+        separator = QFrame()
+        separator.setObjectName("Separator")
+        separator.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(separator)
+
+        attempt_title = QLabel("Текущий тест")
+        attempt_title.setObjectName("CardTitle")
+        layout.addWidget(attempt_title)
+
+        self.simple_attempt_label = QLabel("")
+        self.simple_attempt_label.setObjectName("Hint")
+        self.simple_attempt_label.setWordWrap(True)
+        self.simple_attempt_label.setTextFormat(Qt.TextFormat.RichText)
+        self.simple_attempt_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.simple_attempt_label)
+
+        attempt_buttons = QHBoxLayout()
+        self.simple_auto_btn = QPushButton("Дорешать автоматически")
+        self.simple_auto_btn.setToolTip(
+            "Продолжить auto-прохождение открытой попытки в фоне."
+        )
+        self.simple_auto_btn.clicked.connect(self.on_run_auto)
+        attempt_buttons.addWidget(self.simple_auto_btn)
+        self.simple_tasks_btn = QPushButton("Задания и ручной ответ")
+        self.simple_tasks_btn.clicked.connect(self.on_show_tasks)
+        attempt_buttons.addWidget(self.simple_tasks_btn)
+        layout.addLayout(attempt_buttons)
+
+        self.simple_finish_hint = QLabel(
+            "Когда ответы готовы, заверши тест:"
+        )
+        self.simple_finish_hint.setObjectName("Hint")
+        layout.addWidget(self.simple_finish_hint)
+
+        self.simple_complete_btn = QPushButton("Завершить тест")
+        self.simple_complete_btn.setObjectName("FinishButton")
+        self.simple_complete_btn.setMinimumHeight(44)
+        self.simple_complete_btn.setToolTip(
+            "Завершить открытую попытку и отправить её на проверку. "
+            "Кнопка станет активной, когда попытка открыта."
+        )
+        self.simple_complete_btn.clicked.connect(self.on_complete_attempt)
+        layout.addWidget(self.simple_complete_btn)
+
+        layout.addStretch(1)
+
+        self.simple_background_info = QLabel("")
+        self.simple_background_info.setObjectName("Hint")
+        self.simple_background_info.setWordWrap(True)
+        layout.addWidget(self.simple_background_info)
+        self.simple_background_btn = QPushButton("Открыть фоновую задачу")
+        self.simple_background_btn.clicked.connect(
+            self.on_open_background_tasks
+        )
+        self.simple_background_btn.setVisible(False)
+        layout.addWidget(self.simple_background_btn)
+        return panel
 
     def _build_log_tabs(self) -> None:
         self.log_edit = QPlainTextEdit()
@@ -1363,8 +1726,8 @@ class MainWindow(QMainWindow):
         self.summary_edit.setFont(QFont("monospace", 9))
         self.output_tabs.addTab(self.summary_edit, "Итоговая сводка")
 
-        prompt_widget = QWidget()
-        prompt_layout = QVBoxLayout(prompt_widget)
+        self.prompt_widget = QWidget()
+        prompt_layout = QVBoxLayout(self.prompt_widget)
         prompt_layout.setContentsMargins(10, 10, 10, 10)
         self.prompt_edit = QTextEdit()
         self.prompt_edit.setReadOnly(True)
@@ -1379,7 +1742,9 @@ class MainWindow(QMainWindow):
         prompt_buttons.addWidget(self.save_prompt_btn)
         prompt_buttons.addStretch(1)
         prompt_layout.addLayout(prompt_buttons)
-        self.output_tabs.addTab(prompt_widget, "Промт для нейросети")
+        self.output_tabs.addTab(
+            self.prompt_widget, "Промт для нейросети"
+        )
 
     # ------------------------------------------------------------------
     # Состояние и управление
@@ -1439,13 +1804,65 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
         self._update_controls()
 
+    def on_simple_mode_toggled(self, checked: bool) -> None:
+        self.simple_mode = bool(checked)
+        settings = ui_settings()
+        settings.setValue("appearance/simple_mode", self.simple_mode)
+        settings.sync()
+        self._apply_mode_visibility()
+        self._update_controls()
+        self.statusBar().showMessage(
+            "Простой режим включён"
+            if self.simple_mode
+            else "Обычный режим включён"
+        )
+
+    def _apply_mode_visibility(self) -> None:
+        simple = bool(self.simple_mode)
+        self.simple_mode_btn.blockSignals(True)
+        self.simple_mode_btn.setChecked(simple)
+        self.simple_mode_btn.blockSignals(False)
+        self.simple_mode_btn.setToolTip(
+            "Включён простой режим: только главные действия и подсказки.\n"
+            "Нажми, чтобы показать расширенные настройки."
+            if simple
+            else "Обычный режим со всеми параметрами.\n"
+            "Нажми, чтобы включить простой режим."
+        )
+        self.simple_panel.setVisible(simple)
+        self.auto_group.setVisible(not simple)
+        self.hint_card.setVisible(not simple)
+        self.attempt_label.setVisible(not simple)
+        self.start_attempt_btn.setVisible(not simple)
+        self.open_attempt_btn.setVisible(not simple)
+        self.add_process_btn.setVisible(not simple)
+
+        has_attempt = self.attempt is not None
+        self.output_tabs.setVisible((not simple) or has_attempt)
+        manual_index = self.output_tabs.indexOf(self.manual_group)
+        log_index = self.output_tabs.indexOf(self.log_edit)
+        summary_index = self.output_tabs.indexOf(self.summary_edit)
+        prompt_index = self.output_tabs.indexOf(self.prompt_widget)
+        if manual_index >= 0:
+            self.output_tabs.setTabVisible(manual_index, True)
+        if log_index >= 0:
+            self.output_tabs.setTabVisible(log_index, not simple)
+        if summary_index >= 0:
+            self.output_tabs.setTabVisible(summary_index, True)
+        if prompt_index >= 0:
+            self.output_tabs.setTabVisible(prompt_index, not simple)
+        if simple and has_attempt:
+            current = self.output_tabs.currentWidget()
+            if current not in (self.manual_group, self.summary_edit):
+                self.output_tabs.setCurrentWidget(self.manual_group)
+
     def _update_controls(self) -> None:
         busy = self.busy
         has_attempt = self.attempt is not None
         has_selection = bool(self._selected_items())
         has_task = has_attempt and self.task_table.currentRow() >= 0
         active_processes = self._active_process_count()
-        selected_job = self._selected_process_job()
+        has_processes = bool(self.process_jobs)
 
         self.settings_btn.setEnabled(True)
         self.token_link_btn.setEnabled(True)
@@ -1457,35 +1874,35 @@ class MainWindow(QMainWindow):
         )
         self.start_attempt_btn.setEnabled(not busy and has_selection)
         self.add_process_btn.setEnabled(not busy and has_selection)
-        self.process_add_btn.setEnabled(not busy and has_selection)
-        self.process_remove_btn.setEnabled(
-            selected_job is not None and selected_job.status == "queued"
-        )
-        self.process_retry_btn.setEnabled(
-            selected_job is not None
-            and selected_job.status in {"done", "error", "cancelled"}
-        )
-        self.process_open_btn.setEnabled(
-            selected_job is not None
-            and selected_job.save_path is not None
-            and selected_job.save_path.exists()
-        )
-        self.process_clear_btn.setEnabled(
-            any(
-                job.status in {"done", "error", "cancelled"}
-                for job in self.process_jobs
-            )
-        )
-        self.auto_group.setEnabled(not busy and has_attempt)
+        self.auto_group.setEnabled(not busy)
         self.manual_group.setEnabled(not busy and has_attempt)
-        self.run_auto_btn.setEnabled(not busy and has_attempt)
+        self.run_auto_btn.setEnabled(
+            not busy and has_attempt and bool(self.challenge_id)
+        )
         self.complete_btn.setEnabled(
             not busy and has_attempt and bool(self.challenge_id)
         )
         self.send_answer_btn.setEnabled(not busy and has_task)
         self.copy_prompt_btn.setEnabled(bool(self.current_prompt))
         self.save_prompt_btn.setEnabled(bool(self.current_prompt))
+        self.simple_solve_btn.setEnabled(not busy and has_selection)
+        self.simple_manual_btn.setEnabled(not busy and has_selection)
+        self.simple_open_saved_btn.setEnabled(not busy)
+        self.simple_auto_btn.setEnabled(
+            not busy and has_attempt and bool(self.challenge_id)
+        )
+        self.simple_tasks_btn.setEnabled(not busy and has_attempt)
+        self.simple_complete_btn.setEnabled(
+            not busy and has_attempt and bool(self.challenge_id)
+        )
+        self.background_btn.setVisible(has_processes)
+        self.background_btn.setEnabled(has_processes)
+        if has_processes:
+            self.background_btn.setText(
+                f"Открыть задачу ({len(self.process_jobs)})"
+            )
         self._update_hint_card(has_attempt)
+        self._update_simple_panel()
 
     def _update_hint_card(self, has_attempt: bool) -> None:
         if has_attempt:
@@ -1495,22 +1912,121 @@ class MainWindow(QMainWindow):
                 f"Заданий: {len(self.tasks)} · отвечено: {answered}.<br><br>"
                 "Список заданий и ручной ответ — во вкладке "
                 "<b>«Задания»</b> внизу.<br>"
-                "Здесь можно запустить auto-прохождение или завершить "
-                "попытку."
+                "«Запустить auto в фоне» откроет отдельное окно задачи. "
+                "Когда ответы готовы, нажми <b>«Завершить тест»</b>."
             )
         else:
             self.hint_title.setText("Как начать")
             self.hint_text.setText(
                 "<b>1.</b> Выбери ЦДЗ в списке слева.<br>"
-                "<b>2.</b> Нажми «Начать попытку» для ручной работы или "
-                "«В процессы», чтобы решать несколько ЦДЗ параллельно.<br>"
-                "<b>3.</b> Следи за этапами и журналами во вкладке "
-                "«Процессы» внизу.<br>"
-                "<b>4.</b> В «Настройках» можно сменить тему, шрифт и "
-                "число параллельных процессов.<br><br>"
+                "<b>2.</b> Нажми «Начать вручную» для ручной работы или "
+                "«Запустить в фоне», чтобы решать ЦДЗ в фоне — список "
+                "задач появится в системном трее.<br>"
+                "<b>3.</b> Когда ответы готовы, нажми "
+                "<b>«Завершить тест»</b>.<br>"
+                "<b>4.</b> «Простой режим» оставляет только главные кнопки; "
+                "«Настройки» — тема, шрифт, токен и число задач.<br><br>"
                 "<b>Dry-run</b> — примерочный режим: ответы не отправляются, "
                 "реальная попытка не создаётся."
             )
+
+    def _update_simple_panel(self) -> None:
+        if not hasattr(self, "simple_step_label"):
+            return
+        selected = self.selected_item
+        has_token = bool(cdz.get_env("MESH_TOKEN"))
+        if self.attempt is not None:
+            step = (
+                "<b>Шаг 3 · Заверши тест.</b> Проверь ответы во вкладке "
+                "«Задания» внизу. Когда всё готово, нажми большую кнопку "
+                "<b>«Завершить тест»</b>."
+            )
+        elif not has_token:
+            step = (
+                "<b>Шаг 1 · Введи токен.</b> Нажми «Настройки» вверху и "
+                "вставь MESH_TOKEN. Потом нажми «Показать ЦДЗ»."
+            )
+        elif not self.items:
+            step = (
+                "<b>Шаг 1 · Найди задания.</b> Выбери период и нажми "
+                "«Показать ЦДЗ» в списке слева."
+            )
+        elif selected is None:
+            step = (
+                "<b>Шаг 1 · Выбери ЦДЗ.</b> Нажми на строку в списке слева."
+            )
+        else:
+            step = (
+                "<b>Шаг 2 · Запусти решение.</b> Нажми "
+                "<b>«Решить автоматически»</b> — задача пойдёт в фон "
+                "(следить за ней можно в системном трее). Или нажми "
+                "<b>«Начать вручную»</b>, чтобы отвечать самому."
+            )
+        self.simple_step_label.setText(step)
+
+        if selected is not None:
+            progress = self._selected_progress_text(
+                self._progress_for(selected)
+            )
+            self.simple_selection_label.setText(
+                f"Выбрано: <b>{selected.subject} — {selected.title}</b>"
+                f" ({selected.event_date})<br>{progress}"
+            )
+        elif self.attempt is not None:
+            subject, title = self._subject_and_title()
+            self.simple_selection_label.setText(
+                f"Открыт тест: <b>{subject} — {title}</b>"
+            )
+        else:
+            self.simple_selection_label.setText("ЦДЗ не выбрано.")
+
+        if self.attempt is not None:
+            subject, title = self._subject_and_title()
+            answered = len(self.meta.get("answers") or {})
+            extra = ""
+            if self.save_path is not None:
+                extra = f"<br>Файл: {self.save_path.name}"
+            self.simple_attempt_label.setText(
+                f"<b>{subject} — {title}</b><br>"
+                f"Заданий: {len(self.tasks)} · отвечено: {answered}{extra}"
+            )
+        else:
+            self.simple_attempt_label.setText(
+                "Попытка ещё не открыта. Выбери ЦДЗ и нажми «Начать "
+                "вручную» или «Решить автоматически»."
+            )
+
+        active = self._active_process_count()
+        queued = self._queued_process_count()
+        total = len(self.process_jobs)
+        if total:
+            if active or queued:
+                info = (
+                    f"Фоновые задачи: {active} выполняется, "
+                    f"{queued} в очереди."
+                )
+            else:
+                info = f"Фоновые задачи: готово или завершено — {total}."
+            self.simple_background_info.setText(
+                info + " Окна задач доступны в системном трее."
+            )
+            self.simple_background_btn.setVisible(True)
+            self.simple_background_btn.setText(
+                "Открыть фоновую задачу" + (f" ({total})" if total > 1 else "")
+            )
+        else:
+            self.simple_background_info.setText(
+                "Фоновые задачи появятся здесь. При запуске в фоне иконка "
+                "со списком задач появится в системном трее."
+            )
+            self.simple_background_btn.setVisible(False)
+
+    def on_show_tasks(self) -> None:
+        if self.attempt is None:
+            return
+        self.output_tabs.setVisible(True)
+        self.output_tabs.setCurrentWidget(self.manual_group)
+        self.statusBar().showMessage("Открыты задания и ручной ответ")
 
     def _run_job(
         self,
@@ -1582,6 +2098,7 @@ class MainWindow(QMainWindow):
             return
         self._load_ui_settings()
         self._apply_appearance()
+        self._apply_mode_visibility()
         self.session = None
         self.auth = None
         self.cfg = None
@@ -1886,7 +2403,7 @@ class MainWindow(QMainWindow):
         return result
 
     # ------------------------------------------------------------------
-    # Фоновые процессы
+    # Фоновые задачи и системный трей
     # ------------------------------------------------------------------
 
     def _job_by_id(self, job_id: int) -> ProcessJob | None:
@@ -1894,14 +2411,6 @@ class MainWindow(QMainWindow):
             if job.job_id == job_id:
                 return job
         return None
-
-    def _selected_process_job(self) -> ProcessJob | None:
-        row = self.process_table.currentRow()
-        if row < 0:
-            return None
-        cell = self.process_table.item(row, 0)
-        job_id = cell.data(Qt.ItemDataRole.UserRole) if cell else None
-        return self._job_by_id(int(job_id)) if job_id is not None else None
 
     def _active_process_count(self) -> int:
         return sum(
@@ -1911,112 +2420,206 @@ class MainWindow(QMainWindow):
     def _queued_process_count(self) -> int:
         return sum(1 for job in self.process_jobs if job.status == "queued")
 
+    def _preferred_process_job(self) -> ProcessJob | None:
+        for job in reversed(self.process_jobs):
+            if job.status == "running":
+                return job
+        for job in reversed(self.process_jobs):
+            if job.status == "queued":
+                return job
+        return self.process_jobs[-1] if self.process_jobs else None
+
     @staticmethod
     def _process_mode_text(job: ProcessJob) -> str:
-        if job.options.get("dry_run"):
-            return "Dry-run"
-        mode = str(job.options.get("complete_mode") or "auto")
-        return f"Авто · {mode}"
+        return process_job_mode_text(job)
 
     def _process_status_text(self, job: ProcessJob) -> tuple[str, str]:
-        colors = self.colors
-        if job.status == "queued":
-            return "В очереди", colors["muted"]
-        if job.status == "running":
-            return "Выполняется", colors["accent"]
-        if job.status == "done":
-            return "Готово", colors["success"]
-        if job.status == "error":
-            return "Ошибка", colors["danger"]
-        if job.status == "cancelled":
-            return "Отменён", colors["muted"]
-        return job.status, colors["muted"]
+        return process_status_text(job, self.colors)
 
     @staticmethod
     def _format_elapsed(seconds: float) -> str:
-        total = max(0, int(seconds))
-        hours, remainder = divmod(total, 3600)
-        minutes, secs = divmod(remainder, 60)
-        if hours:
-            return f"{hours}:{minutes:02d}:{secs:02d}"
-        return f"{minutes}:{secs:02d}"
+        return format_elapsed(seconds)
 
-    def _refresh_process_table(self) -> None:
-        selected_id = self.process_log_job_id
-        self.process_table.blockSignals(True)
-        self.process_table.setRowCount(len(self.process_jobs))
-        for row, job in enumerate(self.process_jobs):
-            status_text, status_color = self._process_status_text(job)
-            if job.started_at is not None:
-                end = job.finished_at or time.monotonic()
-                elapsed = self._format_elapsed(end - job.started_at)
-            else:
-                elapsed = "—"
-            title = f"{job.item.subject} — {job.item.title}"
-            values = [
-                str(job.job_id),
-                title,
-                self._process_mode_text(job),
-                status_text,
-                job.stage,
-                elapsed,
-            ]
-            for col, value in enumerate(values):
-                cell = self.process_table.item(row, col)
-                if cell is None:
-                    cell = readonly_item(value)
-                    if col == 0:
-                        cell.setData(
-                            Qt.ItemDataRole.UserRole, job.job_id
-                        )
-                    self.process_table.setItem(row, col, cell)
-                else:
-                    cell.setText(value)
-            self.process_table.item(row, 3).setForeground(
-                QColor(status_color)
-            )
-            tooltip = job.error or job.stage
-            if job.save_path:
-                tooltip = f"{tooltip}\nФайл: {job.save_path}"
-            for col in range(6):
-                cell = self.process_table.item(row, col)
-                if cell is not None:
-                    cell.setToolTip(tooltip)
-            if job.job_id == selected_id:
-                self.process_table.selectRow(row)
-        self.process_table.blockSignals(False)
-        self.process_status_label.setText(
-            "Процессы: "
-            f"{self._active_process_count()} активн. · "
-            f"{self._queued_process_count()} в очереди"
-        )
-        self._update_controls()
+    # --- Системный трей ---------------------------------------------
 
-    def _show_process_log(self, job: ProcessJob | None) -> None:
-        if job is None:
-            self.process_log.clear()
+    def _init_tray(self) -> None:
+        if (
+            os.environ.get("CDZ_MESH_NO_TRAY") == "1"
+            or not QSystemTrayIcon.isSystemTrayAvailable()
+        ):
+            self.tray = None
+            self.tray_menu = None
             return
-        self.process_log.setPlainText(job.log)
-        cursor = self.process_log.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        self.process_log.setTextCursor(cursor)
+        tray = QSystemTrayIcon(self.app_icon, self)
+        tray.setToolTip("ЦДЗ МЭШ")
+        menu = QMenu(self)
+        menu.aboutToShow.connect(self._populate_tray_menu)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.messageClicked.connect(self._restore_main_window)
+        self.tray = tray
+        self.tray_menu = menu
+
+    @property
+    def tray_available(self) -> bool:
+        return self.tray is not None
+
+    def _fill_process_menu(self, menu: QMenu) -> None:
+        if not self.process_jobs:
+            empty = menu.addAction("Нет фоновых задач")
+            empty.setEnabled(False)
+        else:
+            header = menu.addAction("Фоновые задачи")
+            header.setEnabled(False)
+            for job in self.process_jobs:
+                status_text, _color = self._process_status_text(job)
+                action = menu.addAction(f"{job.title} — {status_text}")
+                action.setToolTip(job.stage or status_text)
+                action.triggered.connect(
+                    lambda _checked=False, job_id=job.job_id: (
+                        self.open_process_window(job_id)
+                    )
+                )
+            menu.addSeparator()
+            if any(
+                job.status in {"done", "error", "cancelled"}
+                for job in self.process_jobs
+            ):
+                clear_action = menu.addAction("Очистить завершённые")
+                clear_action.triggered.connect(self.on_clear_processes)
+            menu.addSeparator()
+        show_action = menu.addAction("Открыть главное окно")
+        show_action.triggered.connect(self._restore_main_window)
+        settings_action = menu.addAction("Настройки…")
+        settings_action.triggered.connect(self.on_open_settings)
+        quit_action = menu.addAction("Выйти")
+        quit_action.triggered.connect(self.quit_application)
+
+    def _build_process_menu(self) -> QMenu:
+        menu = QMenu(self)
+        self._fill_process_menu(menu)
+        return menu
+
+    def _populate_tray_menu(self) -> None:
+        if self.tray_menu is None:
+            return
+        self.tray_menu.clear()
+        self._fill_process_menu(self.tray_menu)
+
+    def _update_tray_visibility(self) -> None:
+        if self.tray is None:
+            return
+        visible = bool(self.process_jobs) or self._hidden_to_tray
+        if not visible:
+            self.tray.hide()
+            return
+        self.tray.setToolTip(
+            f"ЦДЗ МЭШ — фоновых задач: {len(self.process_jobs)} "
+            f"({self._active_process_count()} выполняется)"
+        )
+        if not self.tray.isVisible():
+            self.tray.show()
+
+    def _show_process_menu(self) -> None:
+        menu = self._build_process_menu()
+        menu.exec(QCursor.pos())
+
+    def _on_tray_activated(self, reason: Any) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.process_jobs:
+                self._show_process_menu()
+            else:
+                self._restore_main_window()
+        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._restore_main_window()
+
+    def _restore_main_window(self) -> None:
+        self._hidden_to_tray = False
+        self._tray_hide_notified = False
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self._update_tray_visibility()
+
+    def _notify(self, title: str, message: str) -> None:
+        if (
+            self.tray is not None
+            and self.tray.isVisible()
+            and QSystemTrayIcon.supportsMessages()
+        ):
+            self.tray.showMessage(title, message, self.app_icon, 5000)
+        elif self.isVisible():
+            self.statusBar().showMessage(f"{title}: {message}", 5000)
+
+    # --- Окна фоновых задач -----------------------------------------
+
+    def _ensure_process_window(self, job: ProcessJob) -> ProcessWindow:
+        window = self.process_windows.get(job.job_id)
+        if window is None:
+            window = ProcessWindow(job, self)
+            window.setWindowIcon(self.app_icon)
+            window.open_attempt_requested.connect(
+                self.on_open_process_attempt
+            )
+            window.retry_requested.connect(self.on_retry_process_job)
+            window.cancel_requested.connect(self.on_cancel_queued_job)
+            window.show_main_requested.connect(self._restore_main_window)
+            self.process_windows[job.job_id] = window
+            window.refresh(job, self.colors)
+        return window
+
+    def open_process_window(self, job_id: int) -> ProcessWindow | None:
+        job = self._job_by_id(int(job_id))
+        if job is None:
+            return None
+        window = self._ensure_process_window(job)
+        window.refresh(job, self.colors)
+        window.showNormal()
+        window.raise_()
+        window.activateWindow()
+        return window
+
+    def on_open_background_tasks(self) -> None:
+        if not self.process_jobs:
+            return
+        if len(self.process_jobs) == 1:
+            self.open_process_window(self.process_jobs[0].job_id)
+            return
+        self._show_process_menu()
+
+    def _refresh_process_windows(self) -> None:
+        for job_id, window in list(self.process_windows.items()):
+            job = self._job_by_id(job_id)
+            if job is None:
+                window.hide()
+                window.deleteLater()
+                self.process_windows.pop(job_id, None)
+                continue
+            window.refresh(job, self.colors)
+
+    def _refresh_process_ui(self) -> None:
+        active = self._active_process_count()
+        queued = self._queued_process_count()
+        if not self.process_jobs:
+            text = "Фоновые задачи: нет"
+        elif active == 0 and queued == 0:
+            text = f"Фоновые задачи: готово — {len(self.process_jobs)}"
+        else:
+            text = (
+                f"Фоновые задачи: {active} активн. · {queued} в очереди"
+            )
+        self.process_status_label.setText(text)
+        self._refresh_process_windows()
+        self._update_tray_visibility()
+        self._update_controls()
 
     def _append_process_log(self, job: ProcessJob, text: str) -> None:
         if not text:
             return
         job.log += text
-        if self.process_log_job_id == job.job_id:
-            cursor = self.process_log.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            self.process_log.setTextCursor(cursor)
-            self.process_log.insertPlainText(text)
-            self.process_log.ensureCursorVisible()
-
-    def on_process_selected(self) -> None:
-        job = self._selected_process_job()
-        self.process_log_job_id = job.job_id if job else None
-        self._show_process_log(job)
-        self._update_controls()
+        window = self.process_windows.get(job.job_id)
+        if window is not None:
+            window.append_log(text)
 
     def _on_process_output(self, job_id: int, text: str) -> None:
         job = self._job_by_id(job_id)
@@ -2029,7 +2632,7 @@ class MainWindow(QMainWindow):
             return
         job.stage = text
         self._append_process_log(job, f"\n▶ {text}\n")
-        self._refresh_process_table()
+        self._refresh_process_ui()
 
     def _on_process_succeeded(self, job_id: int, result: Any) -> None:
         job = self._job_by_id(job_id)
@@ -2056,10 +2659,36 @@ class MainWindow(QMainWindow):
         if job.save_path:
             message += f" Попытка: {job.save_path.name}"
         self._append_process_log(job, f"\n✓ {message}\n")
-        self._refresh_process_table()
-        self._update_controls()
+        self._append_log(
+            f"Фоновая задача #{job.job_id} завершена: "
+            f"{job.title} — {message}\n"
+        )
+        self._refresh_current_attempt_from_job(job)
+        self._refresh_process_ui()
+        self._notify(f"Готово: {job.title}", message)
 
-    def _on_process_failed(self, job_id: int, message: str, tb: str) -> None:
+    def _refresh_current_attempt_from_job(self, job: ProcessJob) -> None:
+        if job.status != "done":
+            return
+        if not isinstance(job.options.get("existing_attempt"), dict):
+            return
+        if (
+            self.save_path is None
+            or job.save_path is None
+            or Path(self.save_path) != Path(job.save_path)
+            or not Path(job.save_path).exists()
+        ):
+            return
+        try:
+            meta, attempt = cdz.load_attempt_file(job.save_path)
+        except cdz.CdzError:
+            return
+        self._set_attempt_state(meta=meta, attempt=attempt)
+        self._save_prompt(silent=True)
+
+    def _on_process_failed(
+        self, job_id: int, message: str, tb: str
+    ) -> None:
         job = self._job_by_id(job_id)
         if job is None:
             return
@@ -2068,27 +2697,30 @@ class MainWindow(QMainWindow):
         job.error = message
         job.finished_at = time.monotonic()
         cdz.logger.error(
-            "GUI процесс %s: %s\n%s", job_id, message, tb
+            "GUI фоновая задача %s: %s\n%s", job_id, message, tb
         )
         self._append_process_log(job, f"\n✗ Ошибка: {message}\n")
         if tb:
             self._append_process_log(job, tb + "\n")
-        self._refresh_process_table()
-        self.statusBar().showMessage(f"Процесс {job_id}: ошибка")
+        self._append_log(
+            f"Фоновая задача #{job.job_id} завершилась с ошибкой: "
+            f"{message}\n"
+        )
+        self._refresh_process_ui()
+        self.statusBar().showMessage(f"Фоновая задача #{job_id}: ошибка")
         if cdz.MESH_REFRESH_LINK in message or "MESH_TOKEN" in message:
             self._append_log(
-                "⚠ Ошибка токена в процессе. Открой «Настройки» и "
+                "⚠ Ошибка токена в фоновой задаче. Открой «Настройки» и "
                 "обнови MESH_TOKEN.\n"
             )
-        self._update_controls()
+        self._notify(f"Ошибка: {job.title}", message)
 
     def _on_process_finished(self, job_id: int) -> None:
         thread = self.process_threads.pop(job_id, None)
         if thread is not None:
             thread.deleteLater()
-        self._refresh_process_table()
+        self._refresh_process_ui()
         self._start_queued_processes()
-        self._update_controls()
         if self._active_process_count() == 0:
             self._schedule_progress_refresh()
 
@@ -2102,51 +2734,105 @@ class MainWindow(QMainWindow):
         cfg = cdz.load_config()
         session = cdz.make_session(cfg.token)
 
-        report("Поиск ЦДЗ в дневнике…")
-        player = cdz.resolve_player_url(session, cfg, item)
-        challenge_id = str(player.get("challenge_id") or "")
-        if not challenge_id:
-            raise cdz.CdzError("Не удалось определить challenge_id ЦДЗ.")
-
-        report("Авторизация в библиотеке МЭШ…")
-        auth = cdz.authenticate_uchebnik(session, cfg)
-
-        attempt: dict[str, Any] | None = None
-        save_path: Path | None = None
-        if not options.get("dry_run"):
-            report("Создание реальной попытки…")
-            attempt = cdz.start_attempt(
-                session, auth, challenge_id, player
+        existing = options.get("existing_attempt")
+        if isinstance(existing, dict):
+            challenge_id = str(existing.get("challenge_id") or "")
+            if not challenge_id:
+                raise cdz.CdzError(
+                    "Не удалось определить challenge_id ЦДЗ."
+                )
+            attempt = existing.get("attempt")
+            player = existing.get("player")
+            raw_save_path = existing.get("save_path")
+            save_path = (
+                Path(str(raw_save_path)) if raw_save_path else None
             )
-            save_path = cdz.save_attempt(item, challenge_id, attempt)
+            already_answered = dict(
+                existing.get("already_answered") or {}
+            )
 
-        report("Подбор ответов и отправка…")
-        cdz.run_auto(
-            session,
-            auth,
-            challenge_id=challenge_id,
-            attempt=attempt,
-            item=item,
-            player=player,
-            save_path=save_path,
-            already_answered={},
-            answers_file=options.get("answers_file"),
-            dry_run=bool(options.get("dry_run")),
-            complete_mode=str(options.get("complete_mode") or "auto"),
-            save_answers=(
-                not options.get("dry_run")
-                and not options.get("no_save_answers")
-            ),
-            platform=not options.get("no_platform"),
-            duration_minutes=float(options.get("duration_minutes") or 0),
-            duration_jitter_minutes=float(
-                options.get("duration_jitter_minutes") or 0
-            ),
-            title_hint=item.title,
-            subject_hint=item.subject,
-            task_numbers=options.get("task_numbers"),
-            text_answers=bool(options.get("text_answers")),
-        )
+            report("Подключение к библиотеке МЭШ…")
+            auth = cdz.authenticate_uchebnik(session, cfg)
+
+            report("Подбор ответов и отправка…")
+            cdz.run_auto(
+                session,
+                auth,
+                challenge_id=challenge_id,
+                attempt=attempt,
+                item=item,
+                player=player,
+                save_path=save_path,
+                already_answered=already_answered,
+                answers_file=options.get("answers_file"),
+                dry_run=bool(options.get("dry_run")),
+                complete_mode=str(options.get("complete_mode") or "auto"),
+                save_answers=(
+                    not options.get("dry_run")
+                    and not options.get("no_save_answers")
+                ),
+                platform=not options.get("no_platform"),
+                duration_minutes=float(
+                    options.get("duration_minutes") or 0
+                ),
+                duration_jitter_minutes=float(
+                    options.get("duration_jitter_minutes") or 0
+                ),
+                title_hint=item.title,
+                subject_hint=item.subject,
+                task_numbers=options.get("task_numbers"),
+                text_answers=bool(options.get("text_answers")),
+            )
+        else:
+            report("Поиск ЦДЗ в дневнике…")
+            player = cdz.resolve_player_url(session, cfg, item)
+            challenge_id = str(player.get("challenge_id") or "")
+            if not challenge_id:
+                raise cdz.CdzError(
+                    "Не удалось определить challenge_id ЦДЗ."
+                )
+
+            report("Авторизация в библиотеке МЭШ…")
+            auth = cdz.authenticate_uchebnik(session, cfg)
+
+            attempt: dict[str, Any] | None = None
+            save_path: Path | None = None
+            if not options.get("dry_run"):
+                report("Создание реальной попытки…")
+                attempt = cdz.start_attempt(
+                    session, auth, challenge_id, player
+                )
+                save_path = cdz.save_attempt(item, challenge_id, attempt)
+
+            report("Подбор ответов и отправка…")
+            cdz.run_auto(
+                session,
+                auth,
+                challenge_id=challenge_id,
+                attempt=attempt,
+                item=item,
+                player=player,
+                save_path=save_path,
+                already_answered={},
+                answers_file=options.get("answers_file"),
+                dry_run=bool(options.get("dry_run")),
+                complete_mode=str(options.get("complete_mode") or "auto"),
+                save_answers=(
+                    not options.get("dry_run")
+                    and not options.get("no_save_answers")
+                ),
+                platform=not options.get("no_platform"),
+                duration_minutes=float(
+                    options.get("duration_minutes") or 0
+                ),
+                duration_jitter_minutes=float(
+                    options.get("duration_jitter_minutes") or 0
+                ),
+                title_hint=item.title,
+                subject_hint=item.subject,
+                task_numbers=options.get("task_numbers"),
+                text_answers=bool(options.get("text_answers")),
+            )
 
         meta: dict[str, Any] = {}
         current_attempt = attempt
@@ -2183,7 +2869,7 @@ class MainWindow(QMainWindow):
             f"ЦДЗ: {item.subject} — {item.title}\n"
             f"Режим: {self._process_mode_text(job)}\n",
         )
-        self._refresh_process_table()
+        self._refresh_process_ui()
         return job
 
     def _start_queued_processes(self) -> None:
@@ -2232,7 +2918,7 @@ class MainWindow(QMainWindow):
             )
             self.process_threads[job.job_id] = thread
             thread.start()
-        self._refresh_process_table()
+        self._refresh_process_ui()
 
     def _process_options_snapshot(self) -> dict[str, Any] | None:
         raw = self.tasks_edit.text().strip()
@@ -2267,22 +2953,39 @@ class MainWindow(QMainWindow):
     ) -> bool:
         if options.get("dry_run"):
             return True
-        preview = "\n".join(
-            f"• {item.subject} — {item.title}" for item in items[:8]
-        )
-        if len(items) > 8:
-            preview += f"\n… и ещё {len(items) - 8}"
+        existing = isinstance(options.get("existing_attempt"), dict)
         extra = ""
         if options.get("complete_mode") == "yes":
             extra = (
                 "\n\nВнимание: включено принудительное завершение "
                 "(yes) — попытки могут быть завершены частично."
             )
+        if existing:
+            item = items[0]
+            answer = QMessageBox.question(
+                self,
+                "Запустить auto в фоне",
+                "Запустить auto-прохождение текущей попытки в фоне?\n\n"
+                f"Предмет: {item.subject}\n"
+                f"ЦДЗ: {item.title}\n\n"
+                "За ходом можно следить в трее и в отдельном окне задачи."
+                f"{extra}\n\nПродолжить?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return answer == QMessageBox.StandardButton.Yes
+        preview = "\n".join(
+            f"• {item.subject} — {item.title}" for item in items[:8]
+        )
+        if len(items) > 8:
+            preview += f"\n… и ещё {len(items) - 8}"
         answer = QMessageBox.question(
             self,
-            "Запустить процессы",
-            f"Будет запущено процессов: {len(items)}.\n"
-            "Для каждого ЦДЗ будет создана новая реальная попытка."
+            "Запустить в фоне",
+            f"Будет запущено фоновых задач: {len(items)}.\n"
+            "Для каждого ЦДЗ будет создана новая реальная попытка, "
+            "а список задач появится в системном трее."
             f"\n\n{preview}{extra}\n\nПродолжить?",
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No,
@@ -2295,7 +2998,7 @@ class MainWindow(QMainWindow):
         if not items:
             QMessageBox.information(
                 self,
-                "Процессы",
+                "Фоновые задачи",
                 "Сначала выбери одно или несколько ЦДЗ в списке.",
             )
             return
@@ -2317,7 +3020,7 @@ class MainWindow(QMainWindow):
         if duplicates:
             QMessageBox.information(
                 self,
-                "Процессы",
+                "Фоновые задачи",
                 "Уже выполняются или стоят в очереди:\n"
                 + "\n".join(
                     f"• {item.subject} — {item.title}"
@@ -2330,14 +3033,21 @@ class MainWindow(QMainWindow):
             return
         for item in unique:
             self._enqueue_process(item, options)
-        self.output_tabs.setCurrentIndex(0)
         self._start_queued_processes()
+        self._append_log(
+            f"Запущено фоновых задач: {len(unique)}. "
+            "Окна задач — в системном трее или в строке состояния.\n"
+        )
         self.statusBar().showMessage(
-            f"Добавлено процессов: {len(unique)}"
+            f"Запущено в фоне: {len(unique)}. Список задач — в трее."
+        )
+        self._notify(
+            "Задачи запущены в фоне",
+            f"Новых задач: {len(unique)}. Открыть их можно из трея.",
         )
 
-    def on_remove_process(self) -> None:
-        job = self._selected_process_job()
+    def on_cancel_queued_job(self, job_id: int) -> None:
+        job = self._job_by_id(int(job_id))
         if job is None or job.status != "queued":
             return
         self.process_jobs = [
@@ -2345,13 +3055,11 @@ class MainWindow(QMainWindow):
             for candidate in self.process_jobs
             if candidate.job_id != job.job_id
         ]
-        if self.process_log_job_id == job.job_id:
-            self.process_log_job_id = None
-            self._show_process_log(None)
-        self._refresh_process_table()
+        self._refresh_process_ui()
+        self.statusBar().showMessage("Задача убрана из очереди")
 
-    def on_retry_process(self) -> None:
-        job = self._selected_process_job()
+    def on_retry_process_job(self, job_id: int) -> None:
+        job = self._job_by_id(int(job_id))
         if job is None or job.status not in {"done", "error", "cancelled"}:
             return
         if self._item_key(job.item) in {
@@ -2360,14 +3068,44 @@ class MainWindow(QMainWindow):
             if candidate.status in {"queued", "running"}
         }:
             QMessageBox.information(
-                self, "Процессы", "Этот ЦДЗ уже выполняется."
+                self, "Фоновые задачи", "Этот ЦДЗ уже выполняется."
             )
             return
         options = dict(job.options)
+        if isinstance(options.get("existing_attempt"), dict):
+            existing = dict(options["existing_attempt"])
+            if job.save_path is not None and job.save_path.exists():
+                try:
+                    meta, attempt = cdz.load_attempt_file(job.save_path)
+                except cdz.CdzError:
+                    pass
+                else:
+                    existing["attempt"] = attempt
+                    existing["already_answered"] = dict(
+                        meta.get("answers") or {}
+                    )
+                    existing["save_path"] = str(job.save_path)
+                    existing["challenge_id"] = (
+                        job.challenge_id
+                        or str(meta.get("challenge_id") or "")
+                        or str(existing.get("challenge_id") or "")
+                    )
+            options["existing_attempt"] = existing
         if not self._confirm_process_start([job.item], options):
             return
         self._enqueue_process(job.item, options)
         self._start_queued_processes()
+        self.statusBar().showMessage("Задача повторно запущена в фоне")
+
+    def on_retry_process(self) -> None:
+        job = self._preferred_process_job()
+        if job is not None:
+            self.on_retry_process_job(job.job_id)
+
+    def on_remove_process(self) -> None:
+        job = self._preferred_process_job()
+        if job is not None and job.status == "queued":
+            self.on_cancel_queued_job(job.job_id)
 
     def on_clear_processes(self) -> None:
         finished = {"done", "error", "cancelled"}
@@ -2379,13 +3117,17 @@ class MainWindow(QMainWindow):
         self.process_jobs = [
             job for job in self.process_jobs if job.status not in finished
         ]
-        if self.process_log_job_id in {job.job_id for job in removed}:
-            self.process_log_job_id = None
-            self._show_process_log(None)
-        self._refresh_process_table()
+        self._refresh_process_ui()
+        self.statusBar().showMessage("Завершённые задачи очищены")
 
-    def on_open_process_attempt(self, *_args: Any) -> None:
-        job = self._selected_process_job()
+    def on_open_process_attempt(self, job_id: Any = None) -> None:
+        if isinstance(job_id, bool):
+            job_id = None
+        job = (
+            self._job_by_id(int(job_id))
+            if job_id is not None
+            else self._preferred_process_job()
+        )
         if job is None or job.save_path is None:
             return
         try:
@@ -2405,10 +3147,15 @@ class MainWindow(QMainWindow):
             attempt=attempt,
         )
         self._append_log(
-            f"Открыта попытка процесса {job.job_id}: {job.save_path}\n"
+            f"Открыта попытка фоновой задачи #{job.job_id}: "
+            f"{job.save_path}\n"
         )
-        self.output_tabs.setCurrentWidget(self.summary_edit)
-        self.statusBar().showMessage("Попытка процесса открыта")
+        self._restore_main_window()
+        if self.simple_mode:
+            self.output_tabs.setCurrentWidget(self.manual_group)
+        else:
+            self.output_tabs.setCurrentWidget(self.summary_edit)
+        self.statusBar().showMessage("Попытка фоновой задачи открыта")
 
     def _schedule_progress_refresh(self) -> None:
         if not self.items:
@@ -2455,7 +3202,7 @@ class MainWindow(QMainWindow):
         if self._active_process_count():
             self.pending_progress = True
             self.statusBar().showMessage(
-                "Дождись завершения процессов, затем обновлю баллы."
+                "Дождись завершения фоновых задач, затем обновлю баллы."
             )
             return
         items = list(self.items)
@@ -2544,7 +3291,12 @@ class MainWindow(QMainWindow):
         self._refresh_attempt_info()
         self._update_summary()
         self._update_prompt()
+        self._apply_mode_visibility()
         self._update_controls()
+        if hasattr(self, "simple_finish_hint"):
+            self.simple_finish_hint.setText(
+                "Когда ответы готовы, заверши тест:"
+            )
         if self.attempt:
             self.output_tabs.setCurrentWidget(self.manual_group)
 
@@ -2567,7 +3319,7 @@ class MainWindow(QMainWindow):
         if not self.attempt:
             self.attempt_label.setText(
                 "Попытка не выбрана. Выбери ЦДЗ слева и нажми "
-                "«Начать попытку» или открой сохранённую попытку."
+                "«Начать вручную» или открой сохранённую попытку."
             )
             return
 
@@ -2764,10 +3516,17 @@ class MainWindow(QMainWindow):
 
         dry_run = self.dry_run_cb.isChecked()
         complete_mode = str(self.complete_combo.currentData())
+        answers_file = self.answers_file_edit.text().strip() or None
+        if answers_file and not Path(answers_file).expanduser().exists():
+            QMessageBox.warning(
+                self, "Файл ответов", "Указанный файл не существует."
+            )
+            return
+
         if complete_mode == "yes" and not dry_run:
             answer = QMessageBox.question(
                 self,
-                "Завершить попытку?",
+                "Завершить тест?",
                 "Выбрано принудительное завершение (--complete yes). "
                 "Попытка будет завершена, даже если не все задания "
                 "решены. Продолжить?",
@@ -2778,69 +3537,67 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
 
-        answers_file = self.answers_file_edit.text().strip() or None
-        if answers_file and not Path(answers_file).expanduser().exists():
-            QMessageBox.warning(
-                self, "Файл ответов", "Указанный файл не существует."
+        subject, title = self._subject_and_title()
+        item = self.item
+        if item is None:
+            try:
+                homework_id = int(str(self.challenge_id))
+            except (TypeError, ValueError):
+                homework_id = 0
+            item = cdz.CdzItem(
+                index=0,
+                event_date="",
+                subject=subject or "ЦДЗ",
+                title=title or f"Попытка {self.challenge_id}",
+                homework_entry_id=homework_id,
+                material_uuid="",
+            )
+        if self._item_key(item) in {
+            self._item_key(candidate.item)
+            for candidate in self.process_jobs
+            if candidate.status in {"queued", "running"}
+        }:
+            QMessageBox.information(
+                self, "Фоновые задачи", "Этот ЦДЗ уже выполняется в фоне."
             )
             return
 
-        duration = float(self.duration_spin.value())
-        jitter = float(self.jitter_spin.value())
-        text_answers = self.text_answers_cb.isChecked()
-        no_platform = self.no_platform_cb.isChecked()
-        no_save_answers = self.no_save_cb.isChecked()
         reanswer = self.reanswer_cb.isChecked()
         already_answered = (
             {} if reanswer else dict(self.meta.get("answers") or {})
         )
-        attempt = self.attempt
-        item = self.item
-        player = self.player
-        save_path = self.save_path
-        challenge_id = self.challenge_id
-        subject, title = self._subject_and_title()
-
-        def job() -> tuple[Any, ...]:
-            cfg, session, auth = self._prepare_session_auth()
-            cdz.run_auto(
-                session,
-                auth,
-                challenge_id=challenge_id,
-                attempt=attempt,
-                item=item,
-                player=player,
-                save_path=save_path,
-                already_answered=already_answered,
-                answers_file=answers_file,
-                dry_run=dry_run,
-                complete_mode=complete_mode,
-                save_answers=not dry_run and not no_save_answers,
-                platform=not no_platform,
-                duration_minutes=duration,
-                duration_jitter_minutes=jitter,
-                title_hint=title,
-                subject_hint=subject,
-                task_numbers=range_numbers,
-                text_answers=text_answers,
-            )
-            meta, current_attempt = cdz.load_attempt_file(save_path)
-            return cfg, session, auth, meta, current_attempt
-
-        def done(result: tuple[Any, ...]) -> None:
-            cfg, session, auth, meta, current_attempt = result
-            self._set_attempt_state(
-                cfg=cfg,
-                session=session,
-                auth=auth,
-                meta=meta,
-                attempt=current_attempt,
-            )
-            self._save_prompt(silent=True)
-            self.output_tabs.setCurrentWidget(self.summary_edit)
-            self.statusBar().showMessage("Auto-прохождение завершено")
-
-        self._run_job("Auto-прохождение…", job, done)
+        options = {
+            "dry_run": dry_run,
+            "complete_mode": complete_mode,
+            "task_numbers": range_numbers,
+            "duration_minutes": float(self.duration_spin.value()),
+            "duration_jitter_minutes": float(self.jitter_spin.value()),
+            "answers_file": answers_file,
+            "text_answers": self.text_answers_cb.isChecked(),
+            "no_platform": self.no_platform_cb.isChecked(),
+            "no_save_answers": self.no_save_cb.isChecked(),
+            "reanswer": reanswer,
+            "existing_attempt": {
+                "challenge_id": self.challenge_id,
+                "attempt": self.attempt,
+                "player": self.player,
+                "save_path": str(self.save_path),
+                "already_answered": already_answered,
+            },
+        }
+        self._enqueue_process(item, options)
+        self._start_queued_processes()
+        self._append_log(
+            f"Auto-прохождение текущей попытки запущено в фоне: "
+            f"{subject} — {title}. Окно задачи — в трее.\n"
+        )
+        self.statusBar().showMessage(
+            "Auto-прохождение запущено в фоне. Следи за задачей в трее."
+        )
+        self._notify(
+            "Auto запущен в фоне",
+            f"{subject} — {title}. Открыть окно задачи можно из трея.",
+        )
 
     def on_complete_attempt(self) -> None:
         if not self.attempt or not self.challenge_id:
@@ -2852,8 +3609,9 @@ class MainWindow(QMainWindow):
             return
         answer = QMessageBox.question(
             self,
-            "Завершить попытку",
-            "Завершить попытку и отправить её на проверку?",
+            "Завершить тест",
+            "Завершить тест и отправить попытку на проверку?\n\n"
+            "После этого ответы изменять будет нельзя.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -2882,16 +3640,21 @@ class MainWindow(QMainWindow):
             self.cfg = cfg
             self.session = session
             self.auth = auth
-            self._append_log("Попытка завершена.\n")
+            self._append_log("Тест завершён, попытка отправлена на проверку.\n")
             if final_result:
                 text = capture_output(
                     lambda: cdz.print_result_summary(final_result)
                 )
                 if text:
                     self._append_log(text + "\n")
-            self.statusBar().showMessage("Попытка завершена")
+            if hasattr(self, "simple_finish_hint"):
+                self.simple_finish_hint.setText(
+                    "Тест завершён ✓ Можно выбрать следующее ЦДЗ."
+                )
+            self.statusBar().showMessage("Тест завершён")
+            self._notify("Тест завершён", "Попытка отправлена на проверку.")
 
-        self._run_job("Завершение попытки…", job, done)
+        self._run_job("Завершение теста…", job, done)
 
     # ------------------------------------------------------------------
     # Задания и ручной ответ
@@ -3197,22 +3960,52 @@ class MainWindow(QMainWindow):
         self._save_prompt(silent=False)
 
     # ------------------------------------------------------------------
-    # Закрытие окна
+    # Закрытие окна и выход
     # ------------------------------------------------------------------
 
-    def closeEvent(self, event: Any) -> None:
-        active_threads = any(
+    def _has_running_worker(self) -> bool:
+        return self.worker is not None and self.worker.isRunning()
+
+    def _has_running_processes(self) -> bool:
+        return any(
             thread.isRunning() for thread in self.process_threads.values()
         )
-        if (
-            self.worker is not None
-            and self.worker.isRunning()
-        ) or active_threads:
+
+    def _shutdown_windows(self) -> None:
+        self.quitting = True
+        for window in list(self.process_windows.values()):
+            window.elapsed_timer.stop()
+            window.hide()
+        self.process_windows.clear()
+        if self.tray is not None:
+            self.tray.hide()
+
+    def closeEvent(self, event: Any) -> None:
+        if self.quitting:
+            event.accept()
+            return
+        active_processes = (
+            bool(self.process_threads) or self._queued_process_count() > 0
+        )
+        busy = self._has_running_worker() or self._has_running_processes()
+        if self.tray is not None and (active_processes or busy):
+            self._hidden_to_tray = True
+            self.hide()
+            self._update_tray_visibility()
+            if not getattr(self, "_tray_hide_notified", False):
+                self._tray_hide_notified = True
+                self._notify(
+                    "ЦДЗ МЭШ",
+                    "Окно свёрнуто в трей. Операции продолжают работу.",
+                )
+            event.ignore()
+            return
+        if busy:
             QMessageBox.information(
                 self,
                 "Операция выполняется",
-                "Дождись завершения текущей операции и процессов, чтобы "
-                "не прервать отправку ответов.",
+                "Дождись завершения текущей операции и фоновых задач, "
+                "чтобы не прервать отправку ответов.",
             )
             event.ignore()
             return
@@ -3220,8 +4013,8 @@ class MainWindow(QMainWindow):
         if queued:
             answer = QMessageBox.question(
                 self,
-                "Очередь процессов",
-                f"В очереди осталось процессов: {queued}. "
+                "Очередь задач",
+                f"В очереди осталось задач: {queued}. "
                 "Закрыть приложение и отменить их?",
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No,
@@ -3230,8 +4023,39 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._shutdown_windows()
         event.accept()
 
+    def quit_application(self) -> None:
+        if self._has_running_worker() or self._has_running_processes():
+            self._restore_main_window()
+            QMessageBox.information(
+                self,
+                "Операция выполняется",
+                "Дождись завершения фоновых задач и текущей операции, "
+                "чтобы не прервать отправку ответов. Затем выбери «Выйти» "
+                "в трее ещё раз.",
+            )
+            return
+        queued = self._queued_process_count()
+        if queued:
+            self._restore_main_window()
+            answer = QMessageBox.question(
+                self,
+                "Очередь задач",
+                f"В очереди осталось задач: {queued}. "
+                "Выйти и отменить их?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._shutdown_windows()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 def main() -> int:
     has_stderr = sys.stderr is not None
