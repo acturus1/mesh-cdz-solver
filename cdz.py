@@ -41,6 +41,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import uuid
 import urllib.parse
@@ -69,6 +70,10 @@ def _resolve_root() -> Path:
 ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
+
+__version__ = "2.0.0"
+_CONFIG_LOCK = threading.RLock()
+_DATA_LOCK = threading.RLock()
 
 DIARY_BASE = "https://school.mos.ru"
 UCHEBNIK_BASE = "https://uchebnik.mos.ru"
@@ -342,34 +347,61 @@ def extract_person_id(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Записать файл целиком, не оставляя частично записанный JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(
+        f"{path.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+    )
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def update_env_file(updates: dict[str, str]) -> None:
     """Аккуратно обновить значения в .env, сохранив остальные строки."""
-    lines: list[str] = []
-    if ENV_PATH.exists():
-        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
+    with _CONFIG_LOCK:
+        lines: list[str] = []
+        if ENV_PATH.exists():
+            lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
 
-    remaining = dict(updates)
-    result: list[str] = []
-    for line in lines:
-        match = re.match(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
-        if match and match.group(2) in remaining:
-            key = match.group(2)
-            result.append(f"{match.group(1)}{key}={remaining.pop(key)}")
-        else:
-            result.append(line)
-    for key, value in remaining.items():
-        result.append(f"{key}={value}")
+        remaining = dict(updates)
+        result: list[str] = []
+        for line in lines:
+            match = re.match(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+            if match and match.group(2) in remaining:
+                key = match.group(2)
+                result.append(f"{match.group(1)}{key}={remaining.pop(key)}")
+            else:
+                result.append(line)
+        for key, value in remaining.items():
+            result.append(f"{key}={value}")
 
-    content = "\n".join(result).rstrip("\n") + "\n"
-    tmp_path = ENV_PATH.with_name(ENV_PATH.name + ".tmp")
-    tmp_path.write_text(content, encoding="utf-8")
-    if ENV_PATH.exists():
+        content = "\n".join(result).rstrip("\n") + "\n"
+        tmp_path = ENV_PATH.with_name(
+            f"{ENV_PATH.name}.tmp-{os.getpid()}-{threading.get_ident()}"
+        )
         try:
-            os.chmod(tmp_path, ENV_PATH.stat().st_mode)
-        except OSError:
-            pass
-    os.replace(tmp_path, ENV_PATH)
-    logger.info("Файл .env обновлён: %s", ", ".join(updates))
+            tmp_path.write_text(content, encoding="utf-8")
+            if ENV_PATH.exists():
+                try:
+                    os.chmod(tmp_path, ENV_PATH.stat().st_mode)
+                except OSError:
+                    pass
+            os.replace(tmp_path, ENV_PATH)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        logger.info("Файл .env обновлён: %s", ", ".join(updates))
 
 
 def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
@@ -483,6 +515,12 @@ def fetch_profile_id_from_token(token: str) -> str:
 
 
 def load_config(*, allow_refresh: bool = True) -> Config:
+    """Загрузить конфиг, сериализуя обновление одноразового refresh-токена."""
+    with _CONFIG_LOCK:
+        return _load_config(allow_refresh=allow_refresh)
+
+
+def _load_config(*, allow_refresh: bool = True) -> Config:
     token = get_env("MESH_TOKEN") or get_env("MESH_JWT_TOKEN")
     if not token:
         raise CdzError(
@@ -1779,16 +1817,15 @@ def load_answer_bank(path: Path) -> dict[str, dict[str, Any]]:
 def save_answer_bank(
     path: Path, answers: dict[str, dict[str, Any]]
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "_meta": {
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         },
         "answers": answers,
     }
-    path.write_text(
+    _atomic_write_text(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
 
 
@@ -1835,16 +1872,15 @@ def load_wrong_answers(
 def save_wrong_answers(
     path: Path, wrong: dict[str, list[dict[str, Any]]]
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "_meta": {
             "updated_at": datetime.now().isoformat(timespec="seconds"),
         },
         "wrong": wrong,
     }
-    path.write_text(
+    _atomic_write_text(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
 
 
@@ -1950,9 +1986,9 @@ def save_attempt(
         },
         "attempt": attempt,
     }
-    path.write_text(
+    _atomic_write_text(
+        path,
         json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     return path
 
@@ -1988,8 +2024,9 @@ def update_saved_answers(
         meta = data.setdefault("_meta", {})
         answers = meta.setdefault("answers", {})
         answers[str(task_id)] = payload
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        _atomic_write_text(
+            path,
+            json.dumps(data, ensure_ascii=False, indent=2),
         )
     except (OSError, ValueError):
         pass
@@ -3144,7 +3181,7 @@ def save_external_prompt(text: str, challenge_id: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     suffix = safe_filename(str(challenge_id or "cdz"), limit=30)
     path = directory / f"external_prompt_{suffix}.txt"
-    path.write_text(text + "\n", encoding="utf-8")
+    _atomic_write_text(path, text + "\n")
     return path
 
 
@@ -3646,16 +3683,17 @@ def run_auto(
                 "Буду использовать только банк ответов."
             )
 
-    wrong_known = load_wrong_answers(WRONG_ANSWERS_PATH)
-    for task_id, record in source_wrong.items():
-        merge_wrong_answer(wrong_known, task_id, record)
-    if save_answers and source_wrong and not dry_run:
-        save_wrong_answers(WRONG_ANSWERS_PATH, wrong_known)
-        print(
-            "История ошибок обновлена: "
-            f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
-            f"(+{len(source_wrong)})."
-        )
+    with _DATA_LOCK:
+        wrong_known = load_wrong_answers(WRONG_ANSWERS_PATH)
+        for task_id, record in source_wrong.items():
+            merge_wrong_answer(wrong_known, task_id, record)
+        if save_answers and source_wrong and not dry_run:
+            save_wrong_answers(WRONG_ANSWERS_PATH, wrong_known)
+            print(
+                "История ошибок обновлена: "
+                f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
+                f"(+{len(source_wrong)})."
+            )
 
     known = load_answer_bank(ANSWER_BANK_PATH)
     known.update(source_answers)
@@ -3747,20 +3785,22 @@ def run_auto(
                 if platform_answers:
                     known.update(platform_answers)
                     if save_answers and not dry_run:
-                        bank = load_answer_bank(ANSWER_BANK_PATH)
-                        added = sum(
-                            1
-                            for key, value in platform_answers.items()
-                            if bank.get(key) != value
-                        )
-                        if added:
-                            bank.update(platform_answers)
-                            save_answer_bank(ANSWER_BANK_PATH, bank)
-                            print(
-                                "Банк ответов обновлён ответами платформы: "
-                                f"{ANSWER_BANK_PATH.relative_to(ROOT)} "
-                                f"(+{added})."
+                        with _DATA_LOCK:
+                            bank = load_answer_bank(ANSWER_BANK_PATH)
+                            added = sum(
+                                1
+                                for key, value in platform_answers.items()
+                                if bank.get(key) != value
                             )
+                            if added:
+                                bank.update(platform_answers)
+                                save_answer_bank(ANSWER_BANK_PATH, bank)
+                                print(
+                                    "Банк ответов обновлён ответами "
+                                    "платформы: "
+                                    f"{ANSWER_BANK_PATH.relative_to(ROOT)} "
+                                    f"(+{added})."
+                                )
 
     task_ids = [str(task.get("id")) for _group, task in tasks]
     known_count = sum(1 for task_id in task_ids if task_id in known)
@@ -3940,30 +3980,31 @@ def run_auto(
     known.update(verified)
 
     if save_answers and final_result:
-        if verified:
-            merged = load_answer_bank(ANSWER_BANK_PATH)
-            merged.update(verified)
-            save_answer_bank(ANSWER_BANK_PATH, merged)
-            print(
-                "Банк ответов обновлён проверенными ответами: "
-                f"{ANSWER_BANK_PATH.relative_to(ROOT)} "
-                f"(+{len(verified)})."
-            )
+        with _DATA_LOCK:
+            if verified:
+                merged = load_answer_bank(ANSWER_BANK_PATH)
+                merged.update(verified)
+                save_answer_bank(ANSWER_BANK_PATH, merged)
+                print(
+                    "Банк ответов обновлён проверенными ответами: "
+                    f"{ANSWER_BANK_PATH.relative_to(ROOT)} "
+                    f"(+{len(verified)})."
+                )
 
-        actual_wrong = extract_wrong_answers(final_result)
-        wrong_bank = load_wrong_answers(WRONG_ANSWERS_PATH)
-        for task_id, record in actual_wrong.items():
-            merge_wrong_answer(wrong_bank, task_id, record)
-        for task_id, payload in verified.items():
-            forget_wrong_answer(wrong_bank, task_id, payload)
-        if actual_wrong or wrong_bank:
-            save_wrong_answers(WRONG_ANSWERS_PATH, wrong_bank)
-        if actual_wrong:
-            print(
-                "История ошибок обновлена: "
-                f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
-                f"(+{len(actual_wrong)})."
-            )
+            actual_wrong = extract_wrong_answers(final_result)
+            wrong_bank = load_wrong_answers(WRONG_ANSWERS_PATH)
+            for task_id, record in actual_wrong.items():
+                merge_wrong_answer(wrong_bank, task_id, record)
+            for task_id, payload in verified.items():
+                forget_wrong_answer(wrong_bank, task_id, payload)
+            if actual_wrong or wrong_bank:
+                save_wrong_answers(WRONG_ANSWERS_PATH, wrong_bank)
+            if actual_wrong:
+                print(
+                    "История ошибок обновлена: "
+                    f"{WRONG_ANSWERS_PATH.relative_to(ROOT)} "
+                    f"(+{len(actual_wrong)})."
+                )
 
     show_final_summary()
 

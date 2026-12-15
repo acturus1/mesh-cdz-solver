@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Собрать one-click приложение cdz_gui.py."
+        description="Собрать единый файл приложения cdz_gui.py."
     )
     parser.add_argument(
         "--onedir",
@@ -66,8 +66,10 @@ def main() -> int:
     print("\nГотово. Результат лежит в:")
     print(f"  {ROOT / 'dist'}")
     print(
-        "\nНе забудь положить .env рядом с исполняемым файлом.\n"
-        "Папки answers/, attempts/ и logs/ будут созданы рядом с ним."
+        "\nЭто самостоятельный файл: Python и .env рядом не нужны.\n"
+        "При первом запуске приложение само откроет «Настройки» —\n"
+        "вставь MESH_TOKEN (и MESH_REFRESH_TOKEN для автообновления).\n"
+        "Файл .env и папки answers/, attempts/, logs/ появятся рядом."
     )
     return 0
 
