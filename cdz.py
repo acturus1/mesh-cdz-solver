@@ -71,7 +71,7 @@ ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 _CONFIG_LOCK = threading.RLock()
 _DATA_LOCK = threading.RLock()
 
