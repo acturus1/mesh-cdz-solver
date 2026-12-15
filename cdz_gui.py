@@ -1630,6 +1630,31 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self.simple_selection_label)
 
+        time_row = QHBoxLayout()
+        time_row.addWidget(QLabel("Время на ЦДЗ:"))
+        self.simple_duration_spin = QDoubleSpinBox()
+        self.simple_duration_spin.setRange(0.0, 240.0)
+        self.simple_duration_spin.setDecimals(1)
+        self.simple_duration_spin.setSuffix(" мин")
+        self.simple_duration_spin.setMinimumWidth(120)
+        self.simple_duration_spin.setToolTip(
+            "На сколько минут растянуть автоматическое прохождение ЦДЗ. "
+            "0 — без задержки."
+        )
+        self.simple_duration_spin.setValue(self.duration_spin.value())
+        self.simple_duration_spin.valueChanged.connect(
+            self.duration_spin.setValue
+        )
+        self.duration_spin.valueChanged.connect(
+            self.simple_duration_spin.setValue
+        )
+        time_row.addWidget(self.simple_duration_spin)
+        time_hint = QLabel("0 — без задержки")
+        time_hint.setObjectName("Hint")
+        time_row.addWidget(time_hint)
+        time_row.addStretch(1)
+        layout.addLayout(time_row)
+
         selected_buttons = QHBoxLayout()
         self.simple_solve_btn = QPushButton("Решить автоматически")
         self.simple_solve_btn.setObjectName("PrimaryButton")
