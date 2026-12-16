@@ -17,9 +17,6 @@ task1.html
 logs/
 .idea/
 .vscode/
-.gradle/
-.kotlin/
-android/local.properties
 
 build/
 dist/
