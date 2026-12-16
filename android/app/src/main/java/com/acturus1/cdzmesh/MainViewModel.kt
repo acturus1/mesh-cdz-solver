@@ -271,9 +271,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAutoNew(item: CdzItem, durationMinutes: Double) {
+    fun startAutoNew(
+        item: CdzItem,
+        durationMinutes: Double,
+        durationJitterMinutes: Double = 0.0,
+        taskNumbers: String? = null,
+        skipTaskNumbers: String? = null,
+    ) {
         try {
-            repository.enqueueAutoNew(item, durationMinutes)
+            repository.enqueueAutoNew(
+                item,
+                durationMinutes,
+                durationJitterMinutes,
+                taskNumbers,
+                skipTaskNumbers,
+            )
             _state.update { it.copy(mainTab = MainTab.TASKS) }
             _messages.tryEmit("Авторешение запущено.")
         } catch (e: Exception) {
@@ -412,10 +424,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAutoForCurrentAttempt() {
+    fun startAutoForCurrentAttempt(
+        taskNumbers: String? = null,
+        skipTaskNumbers: String? = null,
+    ) {
         val snapshot = _state.value.attempt ?: return
         try {
-            repository.enqueueAutoExisting(snapshot)
+            repository.enqueueAutoExisting(snapshot, taskNumbers, skipTaskNumbers)
             _state.update {
                 it.copy(
                     mainTab = MainTab.TASKS,

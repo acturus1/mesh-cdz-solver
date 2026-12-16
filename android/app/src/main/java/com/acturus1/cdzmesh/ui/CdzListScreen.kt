@@ -55,12 +55,15 @@ fun CdzListScreen(
     onPreset: (PeriodPreset) -> Unit,
     onLoad: () -> Unit,
     onManual: (CdzItem) -> Unit,
-    onAuto: (CdzItem, Double) -> Unit,
+    onAuto: (CdzItem, Double, Double, String?, String?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var manualCandidate by remember { mutableStateOf<CdzItem?>(null) }
     var autoCandidate by remember { mutableStateOf<CdzItem?>(null) }
     var autoMinutes by rememberSaveable { mutableStateOf("10") }
+    var autoJitter by rememberSaveable { mutableStateOf("") }
+    var autoInclude by rememberSaveable { mutableStateOf("") }
+    var autoSkip by rememberSaveable { mutableStateOf("") }
     var autoError by remember { mutableStateOf<String?>(null) }
 
     val tokenUsable = state.tokenStatus?.isUsable == true
@@ -257,25 +260,29 @@ fun CdzListScreen(
                             }
                         } else {
                             Spacer(Modifier.height(12.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Button(
+                                onClick = {
+                                    autoCandidate = item
+                                    autoError = null
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(54.dp),
                             ) {
-                                OutlinedButton(
-                                    onClick = { manualCandidate = item },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("Решить тест")
-                                }
-                                Button(
-                                    onClick = {
-                                        autoCandidate = item
-                                        autoError = null
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text("Авторешение")
-                                }
+                                Text(
+                                    text = "Авторешение",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = { manualCandidate = item },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Решить самому",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                     }
@@ -330,23 +337,88 @@ fun CdzListScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
-                        value = autoMinutes,
+                        value = autoInclude,
                         onValueChange = { value ->
-                            if (value.length <= 6 &&
-                                value.all { it.isDigit() || it == '.' || it == ',' }
-                            ) {
-                                autoMinutes = value
+                            if (value.length <= 80 && value.all(::isTaskSpecChar)) {
+                                autoInclude = value
                                 autoError = null
                             }
                         },
-                        label = { Text("Время решения, минут") },
-                        supportingText = { Text("0 — без задержки") },
+                        label = { Text("Решать задания") },
+                        placeholder = { Text("например, 1-5, 8") },
+                        supportingText = {
+                            Text("Пусто — все задания. Номера через запятую или диапазоном.")
+                        },
                         singleLine = true,
-                        isError = autoError != null,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                        ),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = autoSkip,
+                        onValueChange = { value ->
+                            if (value.length <= 80 && value.all(::isTaskSpecChar)) {
+                                autoSkip = value
+                                autoError = null
+                            }
+                        },
+                        label = { Text("Не решать задания") },
+                        placeholder = { Text("например, 2, 7") },
+                        supportingText = {
+                            Text("Эти задания пропустить. Пусто — ничего не исключать.")
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = autoMinutes,
+                            onValueChange = { value ->
+                                if (value.length <= 6 &&
+                                    value.all { it.isDigit() || it == '.' || it == ',' }
+                                ) {
+                                    autoMinutes = value
+                                    autoError = null
+                                }
+                            },
+                            label = { Text("Время, минут") },
+                            placeholder = { Text("10") },
+                            singleLine = true,
+                            isError = autoError != null,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = autoJitter,
+                            onValueChange = { value ->
+                                if (value.length <= 6 &&
+                                    value.all { it.isDigit() || it == '.' || it == ',' }
+                                ) {
+                                    autoJitter = value
+                                    autoError = null
+                                }
+                            },
+                            label = { Text("Погрешность ±") },
+                            placeholder = { Text("0") },
+                            singleLine = true,
+                            isError = autoError != null,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Время 0–240 мин; погрешность добавляет случайное " +
+                            "отклонение ± минут (0 — без задержки и разброса).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     val error = autoError
                     if (error != null) {
@@ -366,11 +438,47 @@ fun CdzListScreen(
                             .replace(',', '.')
                             .toDoubleOrNull()
                         if (minutes == null || minutes < 0.0 || minutes > 240.0) {
-                            autoError = "Укажи число от 0 до 240."
-                        } else {
-                            autoCandidate = null
-                            onAuto(item, minutes)
+                            autoError = "Время — число от 0 до 240 минут."
+                            return@TextButton
                         }
+                        val jitterText = autoJitter.trim().replace(',', '.')
+                        val jitter = if (jitterText.isEmpty()) {
+                            0.0
+                        } else {
+                            jitterText.toDoubleOrNull()
+                        }
+                        if (jitter == null || jitter < 0.0 || jitter > 240.0) {
+                            autoError = "Погрешность — число от 0 до 240 минут."
+                            return@TextButton
+                        }
+                        if (jitter > 0.0 && minutes <= 0.0) {
+                            autoError = "Погрешность работает только при времени больше 0."
+                            return@TextButton
+                        }
+                        val includeError = validateTaskSpec(
+                            autoInclude,
+                            "Решать задания",
+                        )
+                        if (includeError != null) {
+                            autoError = includeError
+                            return@TextButton
+                        }
+                        val skipError = validateTaskSpec(
+                            autoSkip,
+                            "Не решать задания",
+                        )
+                        if (skipError != null) {
+                            autoError = skipError
+                            return@TextButton
+                        }
+                        autoCandidate = null
+                        onAuto(
+                            item,
+                            minutes,
+                            jitter,
+                            autoInclude.trim().takeIf { it.isNotEmpty() },
+                            autoSkip.trim().takeIf { it.isNotEmpty() },
+                        )
                     },
                 ) {
                     Text("Запустить")
@@ -383,6 +491,40 @@ fun CdzListScreen(
             },
         )
     }
+}
+
+private val taskSpecToken = Regex("^([0-9]+)(?:[-–—:]([0-9]+))?$")
+
+private fun isTaskSpecChar(ch: Char): Boolean =
+    ch.isDigit() ||
+        ch == ' ' ||
+        ch == ',' ||
+        ch == ';' ||
+        ch == '-' ||
+        ch == '–' ||
+        ch == '—' ||
+        ch == ':'
+
+private fun validateTaskSpec(raw: String, label: String): String? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    val chunks = text.split(Regex("[,;\\s]+")).filter { it.isNotEmpty() }
+    for (chunk in chunks) {
+        val match = taskSpecToken.matchEntire(chunk)
+            ?: return "$label: неверный фрагмент «$chunk». Пример: 1-5, 8."
+        val first = match.groupValues[1].toIntOrNull()
+            ?: return "$label: слишком большой номер задания."
+        if (first < 1) return "$label: номера заданий начинаются с 1."
+        if (match.groupValues[2].isNotEmpty()) {
+            val second = match.groupValues[2].toIntOrNull()
+                ?: return "$label: слишком большой номер задания."
+            if (second < 1) return "$label: номера заданий начинаются с 1."
+            if (first > second) {
+                return "$label: начало диапазона больше конца."
+            }
+        }
+    }
+    return null
 }
 
 @Composable

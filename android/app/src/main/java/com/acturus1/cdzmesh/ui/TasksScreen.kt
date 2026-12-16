@@ -211,9 +211,31 @@ private fun JobCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (job.kind.name.startsWith("AUTO") && job.durationMinutes > 0) {
+            if (
+                job.kind.name.startsWith("AUTO") &&
+                (job.durationMinutes > 0 || job.durationJitterMinutes > 0)
+            ) {
+                val jitterText = if (job.durationJitterMinutes > 0) {
+                    " ± ${formatMinutes(job.durationJitterMinutes)}"
+                } else {
+                    ""
+                }
                 Text(
-                    text = "Заданное время: ${formatMinutes(job.durationMinutes)} мин",
+                    text = "Заданное время: ${formatMinutes(job.durationMinutes)}$jitterText мин",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (job.isAuto && !job.taskNumbers.isNullOrBlank()) {
+                Text(
+                    text = "Решать задания: ${job.taskNumbers}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (job.isAuto && !job.skipTaskNumbers.isNullOrBlank()) {
+                Text(
+                    text = "Не решать задания: ${job.skipTaskNumbers}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

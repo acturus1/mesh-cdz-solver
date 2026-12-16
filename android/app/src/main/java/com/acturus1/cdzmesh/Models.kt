@@ -259,6 +259,9 @@ data class Job(
     val message: String? = null,
     val itemJson: String? = null,
     val durationMinutes: Double = 0.0,
+    val durationJitterMinutes: Double = 0.0,
+    val taskNumbers: String? = null,
+    val skipTaskNumbers: String? = null,
 ) {
     val isActive: Boolean
         get() = status == JobStatus.QUEUED || status == JobStatus.RUNNING
