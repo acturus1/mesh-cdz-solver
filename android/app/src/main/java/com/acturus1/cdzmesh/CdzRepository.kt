@@ -144,7 +144,6 @@ class CdzRepository private constructor(context: Context) {
         durationMinutes: Double = 0.0,
         durationJitterMinutes: Double = 0.0,
         taskNumbers: String? = null,
-        skipTaskNumbers: String? = null,
     ): Long {
         val jobId: Long
         var startJob: Job? = null
@@ -164,7 +163,6 @@ class CdzRepository private constructor(context: Context) {
                 durationMinutes = durationMinutes,
                 durationJitterMinutes = durationJitterMinutes,
                 taskNumbers = taskNumbers?.trim()?.takeIf { it.isNotEmpty() },
-                skipTaskNumbers = skipTaskNumbers?.trim()?.takeIf { it.isNotEmpty() },
             )
             _jobs.update { it + job }
             jobId = job.id
@@ -178,7 +176,6 @@ class CdzRepository private constructor(context: Context) {
     fun enqueueAutoExisting(
         snapshot: AttemptSnapshot,
         taskNumbers: String? = null,
-        skipTaskNumbers: String? = null,
     ): Long {
         val jobId: Long
         var startJob: Job? = null
@@ -198,7 +195,6 @@ class CdzRepository private constructor(context: Context) {
                 status = JobStatus.QUEUED,
                 stage = "В очереди",
                 taskNumbers = taskNumbers?.trim()?.takeIf { it.isNotEmpty() },
-                skipTaskNumbers = skipTaskNumbers?.trim()?.takeIf { it.isNotEmpty() },
             )
             _jobs.update { it + job }
             jobId = job.id
@@ -269,7 +265,6 @@ class CdzRepository private constructor(context: Context) {
                             put("duration_minutes", job.durationMinutes)
                             put("duration_jitter_minutes", job.durationJitterMinutes)
                             job.taskNumbers?.let { put("task_numbers", it) }
-                            job.skipTaskNumbers?.let { put("skip_task_numbers", it) }
                         }
                         bridge.call("run_auto_job", payload.toString())
                     }
@@ -282,7 +277,6 @@ class CdzRepository private constructor(context: Context) {
                             put("complete_mode", "auto")
                             put("reanswer", false)
                             job.taskNumbers?.let { put("task_numbers", it) }
-                            job.skipTaskNumbers?.let { put("skip_task_numbers", it) }
                         }
                         bridge.call("run_auto_job", payload.toString())
                     }

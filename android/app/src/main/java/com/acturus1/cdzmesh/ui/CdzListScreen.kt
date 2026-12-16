@@ -55,7 +55,7 @@ fun CdzListScreen(
     onPreset: (PeriodPreset) -> Unit,
     onLoad: () -> Unit,
     onManual: (CdzItem) -> Unit,
-    onAuto: (CdzItem, Double, Double, String?, String?) -> Unit,
+    onAuto: (CdzItem, Double, Double, String?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var manualCandidate by remember { mutableStateOf<CdzItem?>(null) }
@@ -63,7 +63,6 @@ fun CdzListScreen(
     var autoMinutes by rememberSaveable { mutableStateOf("10") }
     var autoJitter by rememberSaveable { mutableStateOf("") }
     var autoInclude by rememberSaveable { mutableStateOf("") }
-    var autoSkip by rememberSaveable { mutableStateOf("") }
     var autoError by remember { mutableStateOf<String?>(null) }
 
     val tokenUsable = state.tokenStatus?.isUsable == true
@@ -353,23 +352,6 @@ fun CdzListScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(6.dp))
-                    OutlinedTextField(
-                        value = autoSkip,
-                        onValueChange = { value ->
-                            if (value.length <= 80 && value.all(::isTaskSpecChar)) {
-                                autoSkip = value
-                                autoError = null
-                            }
-                        },
-                        label = { Text("Не решать задания") },
-                        placeholder = { Text("например, 2, 7") },
-                        supportingText = {
-                            Text("Эти задания пропустить. Пусто — ничего не исключать.")
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -463,21 +445,12 @@ fun CdzListScreen(
                             autoError = includeError
                             return@TextButton
                         }
-                        val skipError = validateTaskSpec(
-                            autoSkip,
-                            "Не решать задания",
-                        )
-                        if (skipError != null) {
-                            autoError = skipError
-                            return@TextButton
-                        }
                         autoCandidate = null
                         onAuto(
                             item,
                             minutes,
                             jitter,
                             autoInclude.trim().takeIf { it.isNotEmpty() },
-                            autoSkip.trim().takeIf { it.isNotEmpty() },
                         )
                     },
                 ) {

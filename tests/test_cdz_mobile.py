@@ -111,23 +111,7 @@ class MobileBridgeTest(unittest.TestCase):
         self.assertIn("MESH_TOKEN=secret-token", env_text)
         self.assertIn("MESH_REFRESH_TOKEN=refresh-token", env_text)
 
-    def test_resolve_task_numbers_with_exclusions(self) -> None:
-        self.assertEqual(
-            cdz_mobile._resolve_task_numbers(self.cdz, "1-5,8", "2,4-5", 10),
-            {1, 3, 8},
-        )
-        self.assertIsNone(
-            cdz_mobile._resolve_task_numbers(self.cdz, "", "", 10)
-        )
-        self.assertEqual(
-            cdz_mobile._resolve_task_numbers(self.cdz, None, "1,3", 4),
-            {2, 4},
-        )
-        with self.assertRaises(Exception):
-            cdz_mobile._resolve_task_numbers(self.cdz, "1-5", "1-5", 10)
-        with self.assertRaises(Exception):
-            cdz_mobile._resolve_task_numbers(self.cdz, "1", "99", 5)
-
+    def test_auto_rejects_negative_jitter(self) -> None:
         raw = cdz_mobile.run_auto_job(
             json.dumps({"mode": "existing", "duration_jitter_minutes": -1})
         )

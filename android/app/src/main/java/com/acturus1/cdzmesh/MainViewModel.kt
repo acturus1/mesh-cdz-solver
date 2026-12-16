@@ -276,7 +276,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         durationMinutes: Double,
         durationJitterMinutes: Double = 0.0,
         taskNumbers: String? = null,
-        skipTaskNumbers: String? = null,
     ) {
         try {
             repository.enqueueAutoNew(
@@ -284,7 +283,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 durationMinutes,
                 durationJitterMinutes,
                 taskNumbers,
-                skipTaskNumbers,
             )
             _state.update { it.copy(mainTab = MainTab.TASKS) }
             _messages.tryEmit("Авторешение запущено.")
@@ -424,13 +422,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAutoForCurrentAttempt(
-        taskNumbers: String? = null,
-        skipTaskNumbers: String? = null,
-    ) {
+    fun startAutoForCurrentAttempt(taskNumbers: String? = null) {
         val snapshot = _state.value.attempt ?: return
         try {
-            repository.enqueueAutoExisting(snapshot, taskNumbers, skipTaskNumbers)
+            repository.enqueueAutoExisting(snapshot, taskNumbers)
             _state.update {
                 it.copy(
                     mainTab = MainTab.TASKS,

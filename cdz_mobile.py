@@ -272,26 +272,6 @@ def _parse_task_numbers(cdz: Any, raw: Any, total: int) -> set[int] | None:
     return parser(text, total)
 
 
-def _resolve_task_numbers(
-    cdz: Any,
-    include_raw: Any,
-    skip_raw: Any,
-    total: int,
-) -> set[int] | None:
-    """Применить список «не решать» к выбранным заданиям."""
-    included = _parse_task_numbers(cdz, include_raw, total)
-    excluded = _parse_task_numbers(cdz, skip_raw, total)
-    if not excluded:
-        return included
-    base = set(range(1, total + 1)) if included is None else set(included)
-    remaining = base - excluded
-    if not remaining:
-        raise ValueError(
-            "Не осталось заданий для решения: все выбранные задания исключены."
-        )
-    return remaining
-
-
 def _snapshot_item_key(meta: dict[str, Any], path: Path) -> str:
     try:
         homework_id = int(meta.get("homework_entry_id") or 0)
@@ -591,11 +571,8 @@ def run_auto_job(payload_json: str) -> str:
             )
         item = _meta_item(cdz, meta, payload, challenge_id)
         tasks_total = len(cdz.all_tasks(attempt))
-        task_numbers = _resolve_task_numbers(
-            cdz,
-            payload.get("task_numbers"),
-            payload.get("skip_task_numbers"),
-            tasks_total,
+        task_numbers = _parse_task_numbers(
+            cdz, payload.get("task_numbers"), tasks_total
         )
         already_answered = (
             {} if reanswer else dict(meta.get("answers") or {})
@@ -657,11 +634,8 @@ def run_auto_job(payload_json: str) -> str:
     attempt = cdz.start_attempt(session, auth, challenge_id, player)
     save_path = cdz.save_attempt(item, challenge_id, attempt)
     tasks_total = len(cdz.all_tasks(attempt))
-    task_numbers = _resolve_task_numbers(
-        cdz,
-        payload.get("task_numbers"),
-        payload.get("skip_task_numbers"),
-        tasks_total,
+    task_numbers = _parse_task_numbers(
+        cdz, payload.get("task_numbers"), tasks_total
     )
     try:
         cdz.run_auto(

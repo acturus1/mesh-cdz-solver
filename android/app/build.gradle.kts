@@ -39,8 +39,8 @@ android {
         applicationId = "com.acturus1.cdzmesh"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2500
-        versionName = "2.5.0"
+        versionCode = 2501
+        versionName = "2.5.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

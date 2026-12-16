@@ -233,13 +233,6 @@ private fun JobCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (job.isAuto && !job.skipTaskNumbers.isNullOrBlank()) {
-                Text(
-                    text = "Не решать задания: ${job.skipTaskNumbers}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
 
             val savePath = job.savePath
             val showOpen = !savePath.isNullOrBlank()
