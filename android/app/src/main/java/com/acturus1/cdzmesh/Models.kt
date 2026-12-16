@@ -49,7 +49,6 @@ internal fun JSONObject.optAnyString(key: String): String? {
 
 data class TokenStatus(
     val hasToken: Boolean,
-    val refreshToken: Boolean,
     val secondsLeft: Long?,
     val expiryText: String,
     val status: String,
@@ -59,13 +58,9 @@ data class TokenStatus(
     val isUsable: Boolean
         get() = hasToken && status != "expired"
 
-    val refreshModeLabel: String
-        get() = if (refreshToken) "автообновление" else "без автообновления"
-
     companion object {
         fun fromJson(json: JSONObject): TokenStatus = TokenStatus(
             hasToken = json.optBoolean("has_token", false),
-            refreshToken = json.optBoolean("refresh_token", false),
             secondsLeft = json.optNullableLong("seconds_left"),
             expiryText = json.optStringOrEmpty("expiry_text"),
             status = json.optStringOrEmpty("status"),
@@ -259,6 +254,7 @@ data class Job(
     val message: String? = null,
     val itemJson: String? = null,
     val durationMinutes: Double = 0.0,
+    val taskNumbers: String? = null,
 ) {
     val isActive: Boolean
         get() = status == JobStatus.QUEUED || status == JobStatus.RUNNING

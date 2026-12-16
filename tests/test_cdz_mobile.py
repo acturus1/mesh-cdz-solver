@@ -97,19 +97,34 @@ class MobileBridgeTest(unittest.TestCase):
         self.assertFalse(status["has_token"])
         self.assertEqual(status["status"], "missing")
 
-        saved = self._call(
-            cdz_mobile.save_token("Bearer secret-token", "refresh-token")
-        )
+        saved = self._call(cdz_mobile.save_token("Bearer secret-token"))
         self.assertTrue(saved["changed"])
         self.assertTrue(saved["has_token"])
 
         tokens = self._call(cdz_mobile.get_tokens())
         self.assertEqual(tokens["token"], "secret-token")
-        self.assertEqual(tokens["refresh_token"], "refresh-token")
+        self.assertNotIn("refresh_token", tokens)
 
         env_text = (self.root / ".env").read_text(encoding="utf-8")
         self.assertIn("MESH_TOKEN=secret-token", env_text)
-        self.assertIn("MESH_REFRESH_TOKEN=refresh-token", env_text)
+        self.assertNotIn("MESH_REFRESH_TOKEN", env_text)
+
+    def test_configure_removes_legacy_refresh_cookie(self) -> None:
+        self.cdz.update_env_file({"MESH_REFRESH_TOKEN": "refresh-token"})
+        os.environ["MESH_REFRESH_TOKEN"] = "refresh-token"
+        self._call(cdz_mobile.configure(str(self.root)))
+        env_text = (self.root / ".env").read_text(encoding="utf-8")
+        self.assertNotIn("MESH_REFRESH_TOKEN", env_text)
+        self.assertNotIn("MESH_REFRESH_TOKEN", os.environ)
+
+    def test_save_token_removes_legacy_refresh_cookie(self) -> None:
+        self.cdz.update_env_file({"MESH_REFRESH_TOKEN": "refresh-token"})
+        saved = self._call(cdz_mobile.save_token("new-token"))
+        self.assertTrue(saved["changed"])
+        env_text = (self.root / ".env").read_text(encoding="utf-8")
+        self.assertIn("MESH_TOKEN=new-token", env_text)
+        self.assertNotIn("MESH_REFRESH_TOKEN", env_text)
+        self.assertNotIn("MESH_REFRESH_TOKEN", os.environ)
 
     def test_list_cdz_maps_items_without_network(self) -> None:
         cfg = self._args(token="token")

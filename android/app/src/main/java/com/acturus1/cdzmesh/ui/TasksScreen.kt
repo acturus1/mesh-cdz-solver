@@ -218,6 +218,13 @@ private fun JobCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            if (job.isAuto && !job.taskNumbers.isNullOrBlank()) {
+                Text(
+                    text = "Задания: ${job.taskNumbers}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             val savePath = job.savePath
             val showOpen = !savePath.isNullOrBlank()

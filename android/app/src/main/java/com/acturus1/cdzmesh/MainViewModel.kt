@@ -141,20 +141,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Настройки / токен
     // ------------------------------------------------------------------
 
-    suspend fun loadStoredTokens(): Pair<String, String> =
+    suspend fun loadStoredToken(): String =
         try {
-            repository.getTokens()
+            repository.getToken()
         } catch (e: Exception) {
             showError(errorMessage(e))
-            "" to ""
+            ""
         }
 
-    fun saveToken(token: String, refreshToken: String) {
+    fun saveToken(token: String) {
         if (_state.value.tokenSaving) return
         _state.update { it.copy(tokenSaving = true) }
         viewModelScope.launch {
             try {
-                val status = repository.saveToken(token, refreshToken)
+                val status = repository.saveToken(token)
                 _state.update {
                     it.copy(
                         tokenSaving = false,
@@ -271,9 +271,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAutoNew(item: CdzItem, durationMinutes: Double) {
+    fun startAutoNew(
+        item: CdzItem,
+        durationMinutes: Double,
+        taskNumbers: String? = null,
+    ) {
         try {
-            repository.enqueueAutoNew(item, durationMinutes)
+            repository.enqueueAutoNew(item, durationMinutes, taskNumbers)
             _state.update { it.copy(mainTab = MainTab.TASKS) }
             _messages.tryEmit("Авторешение запущено.")
         } catch (e: Exception) {
@@ -412,10 +416,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startAutoForCurrentAttempt() {
+    fun startAutoForCurrentAttempt(taskNumbers: String? = null) {
         val snapshot = _state.value.attempt ?: return
         try {
-            repository.enqueueAutoExisting(snapshot)
+            repository.enqueueAutoExisting(snapshot, taskNumbers)
             _state.update {
                 it.copy(
                     mainTab = MainTab.TASKS,

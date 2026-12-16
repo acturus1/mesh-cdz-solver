@@ -177,7 +177,7 @@ fun CdzApp(viewModel: MainViewModel) {
                         state = state,
                         onSave = viewModel::saveToken,
                         onCheck = viewModel::checkToken,
-                        loadTokens = viewModel::loadStoredTokens,
+                        loadToken = viewModel::loadStoredToken,
                     )
                 }
 

@@ -1,4 +1,108 @@
 import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+// Модули стандартной библиотеки Python, которые приложение не импортирует.
+// Список сверен с фактическим sys.modules после import cdz: всё, что нужно
+// requests, urllib3, dotenv и самому cdz.py, здесь отсутствует.
+val prunedStdlibModules = setOf(
+    "asyncio",
+    "multiprocessing",
+    "unittest",
+    "xml",
+    "xmlrpc",
+    "_pyrepl",
+    "pdb",
+    "pydoc",
+    "pydoc_data",
+    "doctest",
+    "bdb",
+    "imaplib",
+    "mailbox",
+    "pickletools",
+    "ctypes",
+    "tarfile",
+    "sqlite3",
+    "decimal",
+    "_pydecimal",
+    "wsgiref",
+    "smtplib",
+    "ftplib",
+    "socketserver",
+    "venv",
+    "ensurepip",
+    "modulefinder",
+    "plistlib",
+    "tomllib",
+    "statistics",
+    "difflib",
+    "configparser",
+    "optparse",
+    "webbrowser",
+    "wave",
+    "gzip",
+    "csv",
+    "zoneinfo",
+    "fractions",
+    "numbers",
+    "subprocess",
+    "profile",
+    "pstats",
+    "trace",
+    "compileall",
+    "symtable",
+    "html",
+    "dbm",
+    "shelve",
+    "_pyio",
+    "sysconfig",
+    "_sysconfigdata__android_aarch64-linux-android",
+    "_sysconfigdata__android_x86_64-linux-android",
+)
+
+// Нативные расширения под удалённые модули и тестовые заглушки CPython.
+val prunedNativeModules = setOf(
+    "_sqlite3",
+    "_decimal",
+    "pyexpat",
+    "_elementtree",
+    "_asyncio",
+    "_statistics",
+    "_lsprof",
+    "_posixsubprocess",
+    "_zoneinfo",
+    "_csv",
+    "_remote_debugging",
+    "xxsubtype",
+    "xxlimited",
+    "xxlimited_35",
+    "_xxtestfuzz",
+)
+
+private fun pruneImy(file: File, modules: Set<String>) {
+    if (!file.isFile) return
+    val temp = File(file.parentFile, file.name + ".tmp")
+    ZipFile(file).use { zip ->
+        ZipOutputStream(temp.outputStream().buffered()).use { out ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory) continue
+                val topLevel = entry.name.substringBefore('/')
+                val module = topLevel.removeSuffix(".pyc").substringBefore('.')
+                if (module in modules) continue
+                out.putNextEntry(ZipEntry(entry.name).apply { time = entry.time })
+                zip.getInputStream(entry).use { it.copyTo(out) }
+                out.closeEntry()
+            }
+        }
+    }
+    if (!temp.renameTo(file)) {
+        temp.copyTo(file, overwrite = true)
+        temp.delete()
+    }
+}
 
 plugins {
     id("com.android.application")
@@ -39,8 +143,8 @@ android {
         applicationId = "com.acturus1.cdzmesh"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2400
-        versionName = "2.4.0"
+        versionCode = 2500
+        versionName = "2.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -104,6 +208,8 @@ android {
         // но при установке библиотеки распаковываются в память устройства.
         jniLibs {
             useLegacyPackaging = true
+            // sqlite3 приложению не нужен: убираем и модуль, и саму библиотеку.
+            excludes += "**/libsqlite3_python.so"
         }
     }
 }
@@ -119,6 +225,42 @@ chaquopy {
     sourceSets {
         getByName("main") {
             srcDir(layout.buildDirectory.dir("generated/python").get().asFile.absolutePath)
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val capitalized = variant.name.replaceFirstChar { it.uppercase() }
+        val miscDir = layout.buildDirectory
+            .dir("python/assets/misc/${variant.name}").get().asFile
+        // Врезаем лишние модули прямо в конце генерации ассетов Chaquopy,
+        // чтобы задача видела уже урезанный результат и не перезапускалась
+        // на каждом билде из-за изменённых выходных файлов.
+        tasks.matching {
+            it.name == "generate${capitalized}PythonMiscAssets"
+        }.configureEach {
+            doLast {
+                pruneImy(
+                    File(miscDir, "chaquopy/stdlib-common.imy"),
+                    prunedStdlibModules,
+                )
+                pruneImy(
+                    File(miscDir, "chaquopy/stdlib-arm64-v8a.imy"),
+                    prunedNativeModules,
+                )
+                val bootstrapNative = File(
+                    miscDir,
+                    "chaquopy/bootstrap-native/arm64-v8a",
+                )
+                bootstrapNative.listFiles()?.forEach { file ->
+                    if (file.name.startsWith("_ctypes.") ||
+                        file.name.startsWith("mmap.")
+                    ) {
+                        file.delete()
+                    }
+                }
+            }
         }
     }
 }
