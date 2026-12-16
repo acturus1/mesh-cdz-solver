@@ -172,7 +172,25 @@ def _token_status(cdz: Any) -> dict[str, Any]:
     }
 
 
-def _item_payload(item: Any) -> dict[str, Any]:
+def _progress_payload(summary: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": str(summary.get("status") or "none"),
+        "status_text": str(summary.get("status_text") or ""),
+        "attempts_used": summary.get("attempts_used"),
+        "attempts_max": summary.get("attempts_max"),
+        "best_got": summary.get("best_got"),
+        "best_max": summary.get("best_max"),
+        "last_got": summary.get("last_got"),
+        "last_max": summary.get("last_max"),
+        "completed_count": int(summary.get("completed_count") or 0),
+        "open_count": int(summary.get("open_count") or 0),
+    }
+
+
+def _item_payload(
+    item: Any,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "index": int(getattr(item, "index", 0) or 0),
         "event_date": str(getattr(item, "event_date", "") or ""),
@@ -184,6 +202,9 @@ def _item_payload(item: Any) -> dict[str, Any]:
         "material_uuid": str(getattr(item, "material_uuid", "") or ""),
         "description": str(getattr(item, "description", "") or ""),
         "event_id": getattr(item, "event_id", None),
+        "progress": (
+            _progress_payload(progress) if progress is not None else None
+        ),
     }
 
 
@@ -432,7 +453,11 @@ def check_token() -> str:
 
 
 @_api
-def list_cdz(date_from: str, date_to: str) -> str:
+def list_cdz(
+    date_from: str,
+    date_to: str,
+    with_progress: bool = True,
+) -> str:
     cdz = _get_cdz()
     start = _parse_iso_date(date_from, "Начало периода")
     end = _parse_iso_date(date_to, "Конец периода")
@@ -441,11 +466,32 @@ def list_cdz(date_from: str, date_to: str) -> str:
     cfg = cdz.load_config()
     session = cdz.make_session(cfg.token)
     items = cdz.collect_cdz(session, cfg, start, end, workers=12)
+
+    progress: dict[tuple[int, str], dict[str, Any]] = {}
+    if with_progress and items:
+        try:
+            auth = cdz.authenticate_uchebnik(session, cfg)
+            progress = cdz.collect_cdz_progress(
+                session, cfg, auth, items, workers=6
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Список важнее баллов: показываем его без прогресса.
+            logger.warning("Не удалось загрузить баллы ЦДЗ: %s", exc)
+
+    payload = [
+        _item_payload(
+            item,
+            progress.get(
+                (item.homework_entry_id, item.material_uuid)
+            ),
+        )
+        for item in items
+    ]
     return _ok(
         date_from=start.isoformat(),
         date_to=end.isoformat(),
         count=len(items),
-        items=[_item_payload(item) for item in items],
+        items=payload,
     )
 
 

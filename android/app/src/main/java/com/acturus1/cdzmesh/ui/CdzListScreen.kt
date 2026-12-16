@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.acturus1.cdzmesh.CdzItem
+import com.acturus1.cdzmesh.CdzProgress
 import com.acturus1.cdzmesh.Job
 import com.acturus1.cdzmesh.PeriodPreset
 import com.acturus1.cdzmesh.UiState
@@ -223,6 +224,10 @@ fun CdzListScreen(
                             text = item.title,
                             style = MaterialTheme.typography.bodyLarge,
                         )
+                        item.progress?.let { progress ->
+                            Spacer(Modifier.height(8.dp))
+                            ProgressBadge(progress)
+                        }
 
                         if (activeJob != null) {
                             Spacer(Modifier.height(10.dp))
@@ -314,6 +319,7 @@ fun CdzListScreen(
         AlertDialog(
             onDismissRequest = { autoCandidate = null },
             title = { Text("Авторешение") },
+
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -375,6 +381,54 @@ fun CdzListScreen(
                     Text("Отмена")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun ProgressBadge(progress: CdzProgress) {
+    val statusLabel = when (progress.status) {
+        "completed" -> "Решено"
+        "open" -> "Не завершено"
+        else -> "Не решено"
+    }
+    val containerColor = when (progress.status) {
+        "completed" -> MaterialTheme.colorScheme.primaryContainer
+        "open" -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val contentColor = when (progress.status) {
+        "completed" -> MaterialTheme.colorScheme.onPrimaryContainer
+        "open" -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val parts = buildList {
+        add(statusLabel)
+        val got = progress.scoreGot
+        val max = progress.scoreMax
+        if (got != null && max != null) {
+            add("$got/$max баллов")
+        }
+        val used = progress.attemptsUsed
+        if (used != null && used > 0) {
+            add(
+                if (progress.attemptsMax != null) {
+                    "попыток $used/${progress.attemptsMax}"
+                } else {
+                    "попыток $used"
+                }
+            )
+        }
+    }
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = containerColor,
+    ) {
+        Text(
+            text = parts.joinToString(" · "),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = contentColor,
         )
     }
 }

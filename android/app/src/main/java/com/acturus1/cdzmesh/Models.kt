@@ -82,6 +82,40 @@ data class CheckTokenResult(
     val message: String,
 )
 
+data class CdzProgress(
+    val status: String,
+    val statusText: String,
+    val attemptsUsed: Int?,
+    val attemptsMax: Int?,
+    val bestGot: Int?,
+    val bestMax: Int?,
+    val lastGot: Int?,
+    val lastMax: Int?,
+    val completedCount: Int,
+    val openCount: Int,
+) {
+    val scoreGot: Int?
+        get() = bestGot ?: lastGot
+
+    val scoreMax: Int?
+        get() = if (bestGot != null) bestMax else lastMax
+
+    companion object {
+        fun fromJson(json: JSONObject): CdzProgress = CdzProgress(
+            status = json.optStringOrEmpty("status"),
+            statusText = json.optStringOrEmpty("status_text"),
+            attemptsUsed = json.optNullableInt("attempts_used"),
+            attemptsMax = json.optNullableInt("attempts_max"),
+            bestGot = json.optNullableInt("best_got"),
+            bestMax = json.optNullableInt("best_max"),
+            lastGot = json.optNullableInt("last_got"),
+            lastMax = json.optNullableInt("last_max"),
+            completedCount = json.optInt("completed_count", 0),
+            openCount = json.optInt("open_count", 0),
+        )
+    }
+}
+
 data class CdzItem(
     val index: Int,
     val eventDate: String,
@@ -91,6 +125,7 @@ data class CdzItem(
     val materialUuid: String,
     val description: String,
     val eventId: Long?,
+    val progress: CdzProgress? = null,
 ) {
     val itemKey: String
         get() = "$homeworkEntryId:$materialUuid"
@@ -116,6 +151,8 @@ data class CdzItem(
             materialUuid = json.optStringOrEmpty("material_uuid"),
             description = json.optStringOrEmpty("description"),
             eventId = json.optNullableLong("event_id"),
+            progress = json.optJSONObject("progress")
+                ?.let(CdzProgress::fromJson),
         )
     }
 }

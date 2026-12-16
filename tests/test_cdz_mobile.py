@@ -119,6 +119,12 @@ class MobileBridgeTest(unittest.TestCase):
             mock.patch.object(
                 self.cdz, "collect_cdz", return_value=[self.item]
             ) as collect,
+            mock.patch.object(
+                self.cdz, "authenticate_uchebnik", return_value=object()
+            ),
+            mock.patch.object(
+                self.cdz, "collect_cdz_progress", return_value={}
+            ),
         ):
             result = self._call(
                 cdz_mobile.list_cdz("2026-12-01", "2026-12-31")
@@ -127,12 +133,73 @@ class MobileBridgeTest(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         self.assertEqual(result["items"][0]["subject"], "Математика")
         self.assertEqual(result["items"][0]["homework_entry_id"], 123)
+        self.assertIsNone(result["items"][0]["progress"])
         self.assertEqual(
             collect.call_args.args[2].isoformat(), "2026-12-01"
         )
         self.assertEqual(
             collect.call_args.args[3].isoformat(), "2026-12-31"
         )
+
+    def test_list_cdz_includes_progress_and_survives_failure(self) -> None:
+        cfg = self._args(token="token")
+        summary = {
+            "status": "completed",
+            "status_text": "выполнено",
+            "attempts_used": 2,
+            "attempts_max": 3,
+            "best_got": 9,
+            "best_max": 10,
+            "last_got": 7,
+            "last_max": 10,
+            "completed_count": 2,
+            "open_count": 0,
+        }
+        with (
+            mock.patch.object(self.cdz, "load_config", return_value=cfg),
+            mock.patch.object(self.cdz, "make_session", return_value=object()),
+            mock.patch.object(
+                self.cdz, "collect_cdz", return_value=[self.item]
+            ),
+            mock.patch.object(
+                self.cdz, "authenticate_uchebnik", return_value=object()
+            ),
+            mock.patch.object(
+                self.cdz,
+                "collect_cdz_progress",
+                return_value={(123, "material-1"): summary},
+            ),
+        ):
+            result = self._call(
+                cdz_mobile.list_cdz("2026-12-01", "2026-12-31")
+            )
+
+        progress = result["items"][0]["progress"]
+        self.assertEqual(progress["status"], "completed")
+        self.assertEqual(progress["status_text"], "выполнено")
+        self.assertEqual(progress["best_got"], 9)
+        self.assertEqual(progress["best_max"], 10)
+        self.assertEqual(progress["attempts_used"], 2)
+        self.assertEqual(progress["attempts_max"], 3)
+
+        with (
+            mock.patch.object(self.cdz, "load_config", return_value=cfg),
+            mock.patch.object(self.cdz, "make_session", return_value=object()),
+            mock.patch.object(
+                self.cdz, "collect_cdz", return_value=[self.item]
+            ),
+            mock.patch.object(
+                self.cdz,
+                "authenticate_uchebnik",
+                side_effect=RuntimeError("нет доступа"),
+            ),
+        ):
+            fallback = self._call(
+                cdz_mobile.list_cdz("2026-12-01", "2026-12-31")
+            )
+
+        self.assertEqual(fallback["count"], 1)
+        self.assertIsNone(fallback["items"][0]["progress"])
 
     def test_list_cdz_rejects_invalid_dates(self) -> None:
         raw = cdz_mobile.list_cdz("2026-12-31", "2026-12-01")

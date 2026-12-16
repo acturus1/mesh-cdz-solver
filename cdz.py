@@ -75,7 +75,7 @@ ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 _CONFIG_LOCK = threading.RLock()
 _DATA_LOCK = threading.RLock()
 
@@ -784,15 +784,74 @@ def collect_cdz(
     return result
 
 
-def print_cdz_list(items: Iterable[CdzItem]) -> None:
-    print(f"\n{'№':>3}  {'Дата':<10}  {'Предмет':<34}  ЦДЗ")
-    print("-" * 100)
-    found = False
-    for item in items:
-        found = True
-        subject = item.subject if len(item.subject) <= 34 else item.subject[:33] + "…"
-        print(f"{item.index:>3}  {item.event_date:<10}  {subject:<34}  {item.title}")
-    if not found:
+def shorten_text(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def progress_columns(
+    summary: dict[str, Any] | None,
+) -> tuple[str, str, str]:
+    """Строки «Попытки», «Баллы» и «Статус» для таблицы list."""
+    if not summary:
+        return "—", "—", "нет данных"
+    used = _int_or_none(summary.get("attempts_used"))
+    limit = _int_or_none(summary.get("attempts_max"))
+    if used is None:
+        attempts = "—"
+    elif limit:
+        attempts = f"{used}/{limit}"
+    else:
+        attempts = str(used)
+
+    got = _int_or_none(summary.get("best_got"))
+    maximum = _int_or_none(summary.get("best_max"))
+    if got is None or maximum is None:
+        got = _int_or_none(summary.get("last_got"))
+        maximum = _int_or_none(summary.get("last_max"))
+    score = (
+        f"{got}/{maximum}"
+        if got is not None and maximum is not None
+        else "—"
+    )
+    status = str(summary.get("status_text") or "нет данных")
+    return attempts, score, status
+
+
+def print_cdz_list(
+    items: Iterable[CdzItem],
+    progress: dict[tuple[int, str], dict[str, Any]] | None = None,
+) -> None:
+    item_list = list(items)
+    if progress is None:
+        print(f"\n{'№':>3}  {'Дата':<10}  {'Предмет':<34}  ЦДЗ")
+        print("-" * 100)
+        for item in item_list:
+            subject = shorten_text(item.subject, 34)
+            print(
+                f"{item.index:>3}  {item.event_date:<10}  "
+                f"{subject:<34}  {item.title}"
+            )
+    else:
+        print(
+            f"\n{'№':>3}  {'Дата':<10}  {'Предмет':<26}  "
+            f"{'ЦДЗ':<38}  {'Попытки':>7}  {'Баллы':>9}  Статус"
+        )
+        print("-" * 128)
+        for item in item_list:
+            attempts, score, status = progress_columns(
+                progress.get(
+                    (item.homework_entry_id, item.material_uuid)
+                )
+            )
+            print(
+                f"{item.index:>3}  {item.event_date:<10}  "
+                f"{shorten_text(item.subject, 26):<26}  "
+                f"{shorten_text(item.title, 38):<38}  "
+                f"{attempts:>7}  {score:>9}  {status}"
+            )
+    if not item_list:
         print("ЦДЗ не найдено.")
         print("Попробуй увеличить период: --from 2026-12-01 --to 2026-12-31")
 
@@ -1383,6 +1442,48 @@ def fetch_cdz_progress(
     )
     summary["challenge_id"] = challenge_id
     return summary
+
+
+def collect_cdz_progress(
+    session: requests.Session,
+    cfg: Config,
+    auth: UchebnikSession,
+    items: Iterable[CdzItem],
+    workers: int = 6,
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """Собрать баллы и статусы попыток по списку ЦДЗ.
+
+    Ошибка по отдельному ЦДЗ не прерывает загрузку остальных: для него
+    прогресс просто останется неизвестным.
+    """
+    item_list = list(items)
+    result: dict[tuple[int, str], dict[str, Any]] = {}
+    if not item_list:
+        return result
+
+    def load(
+        item: CdzItem,
+    ) -> tuple[CdzItem, dict[str, Any] | None]:
+        try:
+            return item, fetch_cdz_progress(session, cfg, auth, item)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Не удалось получить прогресс ЦДЗ «%s»: %s",
+                item.title,
+                exc,
+            )
+            return item, None
+
+    worker_count = max(1, min(workers, len(item_list)))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(load, item) for item in item_list]
+        for future in as_completed(futures):
+            item, summary = future.result()
+            if summary is not None:
+                result[
+                    (item.homework_entry_id, item.material_uuid)
+                ] = summary
+    return result
 
 
 def fetch_attempt_result(
@@ -4139,6 +4240,24 @@ def cmd_library(args: argparse.Namespace) -> int:
     return 0
 
 
+def load_cdz_progress_safe(
+    session: requests.Session,
+    cfg: Config,
+    items: list[CdzItem],
+    workers: int,
+) -> dict[tuple[int, str], dict[str, Any]]:
+    """Загрузить прогресс, не прерывая список из-за ошибки сети."""
+    try:
+        auth = authenticate_uchebnik(session, cfg)
+        return collect_cdz_progress(session, cfg, auth, items, workers=workers)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"⚠ Не удалось загрузить баллы: {exc}",
+            file=sys.stderr,
+        )
+        return {}
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     cfg = load_config()
     session = make_session(cfg.token)
@@ -4146,9 +4265,18 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     if args.json:
         items = collect_cdz(session, cfg, date_from, date_to, workers=args.workers)
+        payload: list[dict[str, Any]] = [asdict(item) for item in items]
+        if args.progress:
+            progress = load_cdz_progress_safe(
+                session, cfg, items, args.workers
+            )
+            for entry, item in zip(payload, items):
+                entry["progress"] = progress.get(
+                    (item.homework_entry_id, item.material_uuid)
+                )
         print(
             json.dumps(
-                [asdict(item) for item in items],
+                payload,
                 ensure_ascii=False,
                 indent=2,
             )
@@ -4159,7 +4287,13 @@ def cmd_list(args: argparse.Namespace) -> int:
         f"Ищу ЦДЗ с {date_from.isoformat()} по {date_to.isoformat()}..."
     )
     items = collect_cdz(session, cfg, date_from, date_to, workers=args.workers)
-    print_cdz_list(items)
+    progress = None
+    if args.progress and items:
+        print("Загружаю баллы и статусы попыток...")
+        progress = load_cdz_progress_safe(
+            session, cfg, items, args.workers
+        )
+    print_cdz_list(items, progress)
     if items:
         print(
             "\nЗапустить прохождение:\n"
@@ -4497,6 +4631,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_period_args(list_parser)
     list_parser.add_argument(
         "--json", action="store_true", help="вывести список в JSON"
+    )
+    list_parser.add_argument(
+        "--progress",
+        "--scores",
+        action="store_true",
+        dest="progress",
+        help="показать баллы и статус попыток (решено/открыта)",
     )
     list_parser.set_defaults(func=cmd_list)
 
