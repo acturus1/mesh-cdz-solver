@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ЦДЗ МЭШ</string>
+    <string name="channel_tasks_name">Задачи ЦДЗ</string>
+    <string name="channel_tasks_description">Ход фоновых задач и автопрохождения</string>
+</resources>

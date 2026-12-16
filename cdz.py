@@ -61,7 +61,11 @@ def _resolve_root() -> Path:
 
     В собранном PyInstaller-приложении файлы должны лежать рядом с
     исполняемым файлом, а не во временной папке распаковки.
+    Android-приложение задаёт свой приватный каталог через CDZ_DATA_ROOT.
     """
+    override = os.getenv("CDZ_DATA_ROOT")
+    if override:
+        return Path(override).expanduser().resolve()
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
@@ -71,7 +75,7 @@ ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 _CONFIG_LOCK = threading.RLock()
 _DATA_LOCK = threading.RLock()
 

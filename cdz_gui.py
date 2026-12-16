@@ -929,37 +929,7 @@ class SettingsDialog(QDialog):
         self.font_combo.setCurrentIndex(index if index >= 0 else 0)
         appearance_form.addRow("Размер шрифта:", self.font_combo)
 
-        self.simple_mode_cb = QCheckBox(
-            "Простой режим — только главные действия и подсказки"
-        )
-        self.simple_mode_cb.setChecked(
-            settings.value("appearance/simple_mode", True, type=bool)
-        )
-        appearance_form.addRow("", self.simple_mode_cb)
         layout.addWidget(appearance_group)
-
-        process_group = QGroupBox("Фоновые задачи")
-        process_form = QFormLayout(process_group)
-        process_form.setContentsMargins(0, 0, 0, 0)
-
-        self.parallel_spin = QSpinBox()
-        self.parallel_spin.setRange(1, 4)
-        self.parallel_spin.setSuffix(" одновременно")
-        try:
-            parallel = int(settings.value("processes/max_parallel", 2))
-        except (TypeError, ValueError):
-            parallel = 2
-        self.parallel_spin.setValue(min(4, max(1, parallel)))
-        process_form.addRow("Параллельные ЦДЗ:", self.parallel_spin)
-
-        self.auto_progress_cb = QCheckBox(
-            "Автоматически загружать попытки и баллы после списка"
-        )
-        self.auto_progress_cb.setChecked(
-            settings.value("behavior/auto_progress", True, type=bool)
-        )
-        process_form.addRow("", self.auto_progress_cb)
-        layout.addWidget(process_group)
 
         data_group = QGroupBox("Данные")
         data_layout = QVBoxLayout(data_group)
@@ -1110,15 +1080,6 @@ class SettingsDialog(QDialog):
             "appearance/font_scale",
             float(self.font_combo.currentData()),
         )
-        settings.setValue(
-            "appearance/simple_mode", self.simple_mode_cb.isChecked()
-        )
-        settings.setValue(
-            "processes/max_parallel", int(self.parallel_spin.value())
-        )
-        settings.setValue(
-            "behavior/auto_progress", self.auto_progress_cb.isChecked()
-        )
         settings.sync()
         self.accept()
 
@@ -1194,19 +1155,9 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self.font_scale = 1.0
         self.font_scale = min(1.5, max(0.85, self.font_scale))
-        self.simple_mode = settings.value(
-            "appearance/simple_mode", True, type=bool
-        )
-        try:
-            self.max_parallel = int(
-                settings.value("processes/max_parallel", 2)
-            )
-        except (TypeError, ValueError):
-            self.max_parallel = 2
-        self.max_parallel = min(4, max(1, self.max_parallel))
-        self.auto_progress = settings.value(
-            "behavior/auto_progress", True, type=bool
-        )
+        self.simple_mode = True
+        self.max_parallel = 2
+        self.auto_progress = True
         self.colors = theme_colors(self.theme)
 
     def _apply_appearance(self) -> None:
@@ -1263,27 +1214,6 @@ class MainWindow(QMainWindow):
         )
         self.token_label.setMinimumWidth(260)
         header_layout.addWidget(self.token_label)
-
-        self.check_token_btn = QPushButton("Проверить")
-        self.check_token_btn.setToolTip(
-            "Проверить токен и определить profile_id"
-        )
-        self.check_token_btn.clicked.connect(self.on_check_token)
-        header_layout.addWidget(self.check_token_btn)
-
-        self.token_link_btn = QPushButton("Ссылка для токена")
-        self.token_link_btn.clicked.connect(self.open_token_link)
-        header_layout.addWidget(self.token_link_btn)
-
-        self.simple_mode_btn = QPushButton("Простой режим")
-        self.simple_mode_btn.setCheckable(True)
-        self.simple_mode_btn.setChecked(self.simple_mode)
-        self.simple_mode_btn.setToolTip(
-            "Простой режим: только главные действия и подсказки.\n"
-            "Нажми, чтобы показать расширенные настройки."
-        )
-        self.simple_mode_btn.toggled.connect(self.on_simple_mode_toggled)
-        header_layout.addWidget(self.simple_mode_btn)
 
         self.settings_btn = QPushButton("Настройки")
         self.settings_btn.setObjectName("PrimaryButton")
@@ -1570,6 +1500,15 @@ class MainWindow(QMainWindow):
         answer_row.addWidget(self.send_answer_btn)
         manual_layout.addLayout(answer_row)
 
+        self.simple_complete_btn = QPushButton("Завершить тест")
+        self.simple_complete_btn.setObjectName("FinishButton")
+        self.simple_complete_btn.setMinimumHeight(44)
+        self.simple_complete_btn.setToolTip(
+            "Завершить открытую попытку и отправить её на проверку."
+        )
+        self.simple_complete_btn.clicked.connect(self.on_complete_attempt)
+        manual_layout.addWidget(self.simple_complete_btn)
+
         self.hint_card = QFrame()
         self.hint_card.setObjectName("Card")
         hint_layout = QVBoxLayout(self.hint_card)
@@ -1721,135 +1660,37 @@ class MainWindow(QMainWindow):
         panel.setObjectName("Card")
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(9)
+        layout.setSpacing(12)
 
-        title = QLabel("Что делать?")
-        title.setObjectName("CardTitle")
-        layout.addWidget(title)
-
-        self.simple_step_label = QLabel("")
-        self.simple_step_label.setWordWrap(True)
-        self.simple_step_label.setTextFormat(Qt.TextFormat.RichText)
-        layout.addWidget(self.simple_step_label)
-
-        self.simple_selection_label = QLabel("")
-        self.simple_selection_label.setObjectName("Hint")
-        self.simple_selection_label.setWordWrap(True)
-        self.simple_selection_label.setTextFormat(Qt.TextFormat.RichText)
-        self.simple_selection_label.setTextInteractionFlags(
+        self.simple_hint_label = QLabel("Выбери ЦДЗ в списке.")
+        self.simple_hint_label.setObjectName("Hint")
+        self.simple_hint_label.setWordWrap(True)
+        self.simple_hint_label.setTextFormat(Qt.TextFormat.RichText)
+        self.simple_hint_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
-        layout.addWidget(self.simple_selection_label)
-
-        time_row = QHBoxLayout()
-        time_row.addWidget(QLabel("Время на ЦДЗ:"))
-        self.simple_duration_spin = QDoubleSpinBox()
-        self.simple_duration_spin.setRange(0.0, 240.0)
-        self.simple_duration_spin.setDecimals(1)
-        self.simple_duration_spin.setSuffix(" мин")
-        self.simple_duration_spin.setMinimumWidth(120)
-        self.simple_duration_spin.setToolTip(
-            "На сколько минут растянуть автоматическое прохождение ЦДЗ. "
-            "0 — без задержки."
-        )
-        self.simple_duration_spin.setValue(self.duration_spin.value())
-        self.simple_duration_spin.valueChanged.connect(
-            self.duration_spin.setValue
-        )
-        self.duration_spin.valueChanged.connect(
-            self.simple_duration_spin.setValue
-        )
-        time_row.addWidget(self.simple_duration_spin)
-        time_hint = QLabel("0 — без задержки")
-        time_hint.setObjectName("Hint")
-        time_row.addWidget(time_hint)
-        time_row.addStretch(1)
-        layout.addLayout(time_row)
-
-        selected_buttons = QHBoxLayout()
-        self.simple_solve_btn = QPushButton("Решить автоматически")
-        self.simple_solve_btn.setObjectName("PrimaryButton")
-        self.simple_solve_btn.setMinimumHeight(38)
-        self.simple_solve_btn.setToolTip(
-            "Запустить выбранные ЦДЗ в фоне: будут созданы новые попытки "
-            "и подобраны ответы. Следить за задачами можно в колонке «Трей»."
-        )
-        self.simple_solve_btn.clicked.connect(self.on_add_processes)
-        selected_buttons.addWidget(self.simple_solve_btn)
-        self.simple_manual_btn = QPushButton("Начать вручную")
-        self.simple_manual_btn.setMinimumHeight(38)
-        self.simple_manual_btn.setToolTip(
-            "Создать новую попытку: она сразу появится в колонке «Трей» "
-            "и откроется для ручных ответов."
-        )
-        self.simple_manual_btn.clicked.connect(self.on_start_attempt)
-        selected_buttons.addWidget(self.simple_manual_btn)
-        layout.addLayout(selected_buttons)
-
-        self.simple_open_saved_btn = QPushButton(
-            "Открыть сохранённую попытку…"
-        )
-        self.simple_open_saved_btn.clicked.connect(self.on_open_attempt_file)
-        layout.addWidget(self.simple_open_saved_btn)
-
-        separator = QFrame()
-        separator.setObjectName("Separator")
-        separator.setFrameShape(QFrame.Shape.HLine)
-        layout.addWidget(separator)
-
-        attempt_title = QLabel("Текущий тест")
-        attempt_title.setObjectName("CardTitle")
-        layout.addWidget(attempt_title)
-
-        self.simple_attempt_label = QLabel("")
-        self.simple_attempt_label.setObjectName("Hint")
-        self.simple_attempt_label.setWordWrap(True)
-        self.simple_attempt_label.setTextFormat(Qt.TextFormat.RichText)
-        self.simple_attempt_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        layout.addWidget(self.simple_attempt_label)
-
-        attempt_buttons = QHBoxLayout()
-        self.simple_auto_btn = QPushButton("Дорешать автоматически")
-        self.simple_auto_btn.setToolTip(
-            "Продолжить auto-прохождение открытой попытки в фоне."
-        )
-        self.simple_auto_btn.clicked.connect(self.on_run_auto)
-        attempt_buttons.addWidget(self.simple_auto_btn)
-        self.simple_tasks_btn = QPushButton("Задания и ручной ответ")
-        self.simple_tasks_btn.clicked.connect(self.on_show_tasks)
-        attempt_buttons.addWidget(self.simple_tasks_btn)
-        layout.addLayout(attempt_buttons)
-
-        self.simple_finish_hint = QLabel(
-            "Когда ответы готовы, заверши тест:"
-        )
-        self.simple_finish_hint.setObjectName("Hint")
-        layout.addWidget(self.simple_finish_hint)
-
-        self.simple_complete_btn = QPushButton("Завершить тест")
-        self.simple_complete_btn.setObjectName("FinishButton")
-        self.simple_complete_btn.setMinimumHeight(44)
-        self.simple_complete_btn.setToolTip(
-            "Завершить открытую попытку и отправить её на проверку. "
-            "Кнопка станет активной, когда попытка открыта."
-        )
-        self.simple_complete_btn.clicked.connect(self.on_complete_attempt)
-        layout.addWidget(self.simple_complete_btn)
-
+        layout.addWidget(self.simple_hint_label)
         layout.addStretch(1)
 
-        self.simple_background_info = QLabel("")
-        self.simple_background_info.setObjectName("Hint")
-        self.simple_background_info.setWordWrap(True)
-        layout.addWidget(self.simple_background_info)
-        self.simple_background_btn = QPushButton("Открыть фоновую задачу")
-        self.simple_background_btn.clicked.connect(
-            self.on_open_background_tasks
+        self.simple_manual_btn = QPushButton("Решить тест")
+        self.simple_manual_btn.setObjectName("PrimaryButton")
+        self.simple_manual_btn.setMinimumHeight(54)
+        self.simple_manual_btn.setToolTip(
+            "Создать новую попытку и открыть задания для ручных ответов."
         )
-        self.simple_background_btn.setVisible(False)
-        layout.addWidget(self.simple_background_btn)
+        self.simple_manual_btn.clicked.connect(self.on_start_attempt)
+        layout.addWidget(self.simple_manual_btn)
+
+        self.simple_solve_btn = QPushButton("Авторешение")
+        self.simple_solve_btn.setObjectName("FinishButton")
+        self.simple_solve_btn.setMinimumHeight(54)
+        self.simple_solve_btn.setToolTip(
+            "Создать новую попытку и решить её автоматически. "
+            "Перед запуском нужно указать время."
+        )
+        self.simple_solve_btn.clicked.connect(self.on_auto_solution)
+        layout.addWidget(self.simple_solve_btn)
+        layout.addStretch(1)
         return panel
 
     def _build_log_tabs(self) -> None:
@@ -1941,57 +1782,34 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
         self._update_controls()
 
-    def on_simple_mode_toggled(self, checked: bool) -> None:
-        self.simple_mode = bool(checked)
-        settings = ui_settings()
-        settings.setValue("appearance/simple_mode", self.simple_mode)
-        settings.sync()
-        self._apply_mode_visibility()
-        self._update_controls()
-        self.statusBar().showMessage(
-            "Простой режим включён"
-            if self.simple_mode
-            else "Обычный режим включён"
-        )
-
     def _apply_mode_visibility(self) -> None:
-        simple = bool(self.simple_mode)
-        self.simple_mode_btn.blockSignals(True)
-        self.simple_mode_btn.setChecked(simple)
-        self.simple_mode_btn.blockSignals(False)
-        self.simple_mode_btn.setToolTip(
-            "Включён простой режим: только главные действия и подсказки.\n"
-            "Нажми, чтобы показать расширенные настройки."
-            if simple
-            else "Обычный режим со всеми параметрами.\n"
-            "Нажми, чтобы включить простой режим."
-        )
-        self.simple_panel.setVisible(simple)
-        self.auto_group.setVisible(not simple)
-        self.hint_card.setVisible(not simple)
-        self.attempt_label.setVisible(not simple)
-        self.start_attempt_btn.setVisible(not simple)
-        self.open_attempt_btn.setVisible(not simple)
-        self.add_process_btn.setVisible(not simple)
+        """Оставляет на экране только список ЦДЗ и две кнопки."""
+        self.simple_mode = True
+        self.simple_panel.setVisible(True)
+        for widget in (
+            self.auto_group,
+            self.hint_card,
+            self.attempt_label,
+            self.start_attempt_btn,
+            self.open_attempt_btn,
+            self.add_process_btn,
+            self.refresh_progress_btn,
+            self.selected_label,
+            self.selected_progress_label,
+        ):
+            widget.setVisible(False)
 
         has_attempt = self.attempt is not None
-        self.output_tabs.setVisible((not simple) or has_attempt)
+        self.output_tabs.setVisible(has_attempt)
         manual_index = self.output_tabs.indexOf(self.manual_group)
-        log_index = self.output_tabs.indexOf(self.log_edit)
-        summary_index = self.output_tabs.indexOf(self.summary_edit)
-        prompt_index = self.output_tabs.indexOf(self.prompt_widget)
-        if manual_index >= 0:
-            self.output_tabs.setTabVisible(manual_index, True)
-        if log_index >= 0:
-            self.output_tabs.setTabVisible(log_index, not simple)
-        if summary_index >= 0:
-            self.output_tabs.setTabVisible(summary_index, True)
-        if prompt_index >= 0:
-            self.output_tabs.setTabVisible(prompt_index, not simple)
-        if simple and has_attempt:
-            current = self.output_tabs.currentWidget()
-            if current not in (self.manual_group, self.summary_edit):
-                self.output_tabs.setCurrentWidget(self.manual_group)
+        for index in range(self.output_tabs.count()):
+            is_manual = index == manual_index
+            self.output_tabs.setTabVisible(index, is_manual)
+        self.output_tabs.tabBar().setVisible(False)
+        if has_attempt:
+            self.output_tabs.setCurrentWidget(self.manual_group)
+
+        self.tray_panel.setVisible(bool(self.process_jobs))
 
     def _update_controls(self) -> None:
         busy = self.busy
@@ -2002,9 +1820,7 @@ class MainWindow(QMainWindow):
         has_processes = bool(self.process_jobs)
 
         self.settings_btn.setEnabled(True)
-        self.token_link_btn.setEnabled(True)
         self.show_list_btn.setEnabled(not busy)
-        self.check_token_btn.setEnabled(not busy)
         self.open_attempt_btn.setEnabled(not busy)
         self.refresh_progress_btn.setEnabled(
             not busy and bool(self.items) and active_processes == 0
@@ -2024,11 +1840,6 @@ class MainWindow(QMainWindow):
         self.save_prompt_btn.setEnabled(bool(self.current_prompt))
         self.simple_solve_btn.setEnabled(not busy and has_selection)
         self.simple_manual_btn.setEnabled(not busy and has_selection)
-        self.simple_open_saved_btn.setEnabled(not busy)
-        self.simple_auto_btn.setEnabled(
-            not busy and has_attempt and bool(self.challenge_id)
-        )
-        self.simple_tasks_btn.setEnabled(not busy and has_attempt)
         self.simple_complete_btn.setEnabled(
             not busy and has_attempt and bool(self.challenge_id)
         )
@@ -2038,125 +1849,49 @@ class MainWindow(QMainWindow):
             self.background_btn.setText(
                 f"Открыть задачу ({len(self.process_jobs)})"
             )
-        self._update_hint_card(has_attempt)
         self._update_simple_panel()
 
-    def _update_hint_card(self, has_attempt: bool) -> None:
-        if has_attempt:
-            self.hint_title.setText("Текущая попытка")
-            answered = len(self.meta.get("answers") or {})
-            self.hint_text.setText(
-                f"Заданий: {len(self.tasks)} · отвечено: {answered}.<br><br>"
-                "Список заданий и ручной ответ — во вкладке "
-                "<b>«Задания»</b> внизу.<br>"
-                "«Запустить auto в фоне» откроет отдельное окно задачи. "
-                "Когда ответы готовы, нажми <b>«Завершить тест»</b>."
-            )
-        else:
-            self.hint_title.setText("Как начать")
-            self.hint_text.setText(
-                "<b>1.</b> Выбери ЦДЗ в списке слева.<br>"
-                "<b>2.</b> Нажми «Начать вручную», чтобы создать попытку "
-                "(она сразу появится в колонке «Трей»), или «Запустить "
-                "в фоне», чтобы решать ЦДЗ автоматически.<br>"
-                "<b>3.</b> Когда ответы готовы, нажми "
-                "<b>«Завершить тест»</b>.<br>"
-                "<b>4.</b> «Простой режим» оставляет только главные кнопки; "
-                "«Настройки» — тема, шрифт, токен и число задач.<br><br>"
-                "<b>Dry-run</b> — примерочный режим: ответы не отправляются, "
-                "реальная попытка не создаётся."
-            )
-
     def _update_simple_panel(self) -> None:
-        if not hasattr(self, "simple_step_label"):
+        if not hasattr(self, "simple_hint_label"):
             return
         selected = self.selected_item
         has_token = bool(cdz.get_env("MESH_TOKEN"))
-        if self.attempt is not None:
-            step = (
-                "<b>Шаг 3 · Заверши тест.</b> Проверь ответы во вкладке "
-                "«Задания» внизу. Когда всё готово, нажми большую кнопку "
-                "<b>«Завершить тест»</b>."
-            )
-        elif not has_token:
-            step = (
-                "<b>Шаг 1 · Введи токен.</b> Нажми «Настройки» вверху и "
-                "вставь MESH_TOKEN. Потом нажми «Показать ЦДЗ»."
+        if not has_token:
+            hint = (
+                "Укажи MESH_TOKEN в <b>«Настройках»</b> вверху, затем "
+                "нажми <b>«Показать ЦДЗ»</b>."
             )
         elif not self.items:
-            step = (
-                "<b>Шаг 1 · Найди задания.</b> Выбери период и нажми "
-                "«Показать ЦДЗ» в списке слева."
+            hint = (
+                "Выбери период и нажми <b>«Показать ЦДЗ»</b> "
+                "в списке слева."
             )
-        elif selected is None:
-            step = (
-                "<b>Шаг 1 · Выбери ЦДЗ.</b> Нажми на строку в списке слева."
-            )
-        else:
-            step = (
-                "<b>Шаг 2 · Запусти решение.</b> Нажми "
-                "<b>«Решить автоматически»</b> — задача пойдёт в фон "
-                "(следить за ней можно в колонке «Трей»). Или нажми "
-                "<b>«Начать вручную»</b>, чтобы отвечать самому."
-            )
-        self.simple_step_label.setText(step)
-
-        if selected is not None:
-            progress = self._selected_progress_text(
-                self._progress_for(selected)
-            )
-            self.simple_selection_label.setText(
-                f"Выбрано: <b>{selected.subject} — {selected.title}</b>"
-                f" ({selected.event_date})<br>{progress}"
+        elif selected is not None:
+            hint = (
+                f"<b>{selected.subject} — {selected.title}</b><br>"
+                f"{selected.event_date}<br><br>"
+                "<b>«Решить тест»</b> — новая попытка для ручных ответов."
+                "<br><b>«Авторешение»</b> — решить автоматически; "
+                "приложение спросит только время."
             )
         elif self.attempt is not None:
             subject, title = self._subject_and_title()
-            self.simple_selection_label.setText(
-                f"Открыт тест: <b>{subject} — {title}</b>"
-            )
+            hint = f"Открыт тест: <b>{subject} — {title}</b>"
         else:
-            self.simple_selection_label.setText("ЦДЗ не выбрано.")
+            hint = "Выбери ЦДЗ в списке слева."
 
-        if self.attempt is not None:
-            subject, title = self._subject_and_title()
-            answered = len(self.meta.get("answers") or {})
-            extra = ""
-            if self.save_path is not None:
-                extra = f"<br>Файл: {self.save_path.name}"
-            self.simple_attempt_label.setText(
-                f"<b>{subject} — {title}</b><br>"
-                f"Заданий: {len(self.tasks)} · отвечено: {answered}{extra}"
-            )
-        else:
-            self.simple_attempt_label.setText(
-                "Попытка ещё не открыта. Выбери ЦДЗ и нажми «Начать "
-                "вручную» или «Решить автоматически»."
-            )
-
-        active = self._active_process_count()
-        queued = self._queued_process_count()
         total = len(self.process_jobs)
         if total:
+            active = self._active_process_count()
+            queued = self._queued_process_count()
             if active or queued:
-                info = (
-                    f"Фоновые задачи: {active} выполняется, "
-                    f"{queued} в очереди."
+                hint += (
+                    f"<br><br>Фоновые задачи: {active} выполняется, "
+                    f"{queued} в очереди — справа."
                 )
             else:
-                info = f"Фоновые задачи: готово или завершено — {total}."
-            self.simple_background_info.setText(
-                info + " Задачи доступны в колонке «Трей»."
-            )
-            self.simple_background_btn.setVisible(True)
-            self.simple_background_btn.setText(
-                "Открыть фоновую задачу" + (f" ({total})" if total > 1 else "")
-            )
-        else:
-            self.simple_background_info.setText(
-                "Задачи появятся здесь и в колонке «Трей» сразу после "
-                "запуска — как только начнётся попытка."
-            )
-            self.simple_background_btn.setVisible(False)
+                hint += f"<br><br>Фоновые задачи завершены ({total}) — справа."
+        self.simple_hint_label.setText(hint)
 
     def on_show_tasks(self) -> None:
         if self.attempt is None:
@@ -2856,6 +2591,8 @@ class MainWindow(QMainWindow):
         self._refresh_process_windows()
         self._refresh_tray_table()
         self._update_tray_visibility()
+        if hasattr(self, "tray_panel"):
+            self.tray_panel.setVisible(bool(self.process_jobs))
         self._update_controls()
 
     def _append_process_log(self, job: ProcessJob, text: str) -> None:
@@ -3363,6 +3100,63 @@ class MainWindow(QMainWindow):
         )
         return answer == QMessageBox.StandardButton.Yes
 
+    def on_auto_solution(self) -> None:
+        items = self._selected_items()
+        if not items:
+            QMessageBox.information(
+                self,
+                "Авторешение",
+                "Сначала выбери одно или несколько ЦДЗ в списке.",
+            )
+            return
+        default = float(self.duration_spin.value())
+        if default <= 0:
+            default = 10.0
+        minutes, ok = QInputDialog.getDouble(
+            self,
+            "Авторешение",
+            "За сколько минут решить ЦДЗ?",
+            default,
+            0.0,
+            240.0,
+            1,
+        )
+        if not ok:
+            return
+        self.duration_spin.setValue(minutes)
+        options = self._process_options_snapshot()
+        if options is None:
+            return
+        options["duration_minutes"] = float(minutes)
+        options["complete_mode"] = "auto"
+
+        active_keys = {
+            self._item_key(job.item)
+            for job in self.process_jobs
+            if job.status in {"queued", "running"}
+        }
+        unique = [
+            item for item in items
+            if self._item_key(item) not in active_keys
+        ]
+        if not unique:
+            QMessageBox.information(
+                self,
+                "Авторешение",
+                "Выбранные ЦДЗ уже выполняются или стоят в очереди.",
+            )
+            return
+        for item in unique:
+            self._enqueue_process(item, options)
+        self._start_queued_processes()
+        self._append_log(
+            f"Авторешение запущено: {len(unique)}. "
+            f"Время: {minutes:g} мин.\n"
+        )
+        self.statusBar().showMessage(
+            f"Авторешение запущено: {len(unique)}. Задачи — справа."
+        )
+
     def on_add_processes(self) -> None:
         items = self._selected_items()
         if not items:
@@ -3659,10 +3453,6 @@ class MainWindow(QMainWindow):
         self._update_prompt()
         self._apply_mode_visibility()
         self._update_controls()
-        if hasattr(self, "simple_finish_hint"):
-            self.simple_finish_hint.setText(
-                "Когда ответы готовы, заверши тест:"
-            )
         if self.attempt:
             self.output_tabs.setCurrentWidget(self.manual_group)
 
@@ -3958,10 +3748,6 @@ class MainWindow(QMainWindow):
                 )
                 if text:
                     self._append_log(text + "\n")
-            if hasattr(self, "simple_finish_hint"):
-                self.simple_finish_hint.setText(
-                    "Тест завершён ✓ Можно выбрать следующее ЦДЗ."
-                )
             self.statusBar().showMessage(
                 "Тест завершён — попытка отправлена на проверку."
             )
