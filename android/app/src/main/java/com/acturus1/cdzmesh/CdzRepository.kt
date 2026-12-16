@@ -55,11 +55,13 @@ class CdzRepository private constructor(context: Context) {
     suspend fun getTokenStatus(): TokenStatus =
         callBridge("get_token_status") { TokenStatus.fromJson(it) }
 
-    suspend fun getToken(): String =
-        callBridge("get_tokens") { it.optStringOrEmpty("token") }
+    suspend fun getTokens(): Pair<String, String> =
+        callBridge("get_tokens") {
+            it.optStringOrEmpty("token") to it.optStringOrEmpty("refresh_token")
+        }
 
-    suspend fun saveToken(token: String): TokenStatus =
-        callBridge("save_token", token) { TokenStatus.fromJson(it) }
+    suspend fun saveToken(token: String, refreshToken: String): TokenStatus =
+        callBridge("save_token", token, refreshToken) { TokenStatus.fromJson(it) }
 
     suspend fun checkToken(): CheckTokenResult =
         callBridge("check_token") {
@@ -137,11 +139,7 @@ class CdzRepository private constructor(context: Context) {
         return job.id
     }
 
-    fun enqueueAutoNew(
-        item: CdzItem,
-        durationMinutes: Double = 0.0,
-        taskNumbers: String? = null,
-    ): Long {
+    fun enqueueAutoNew(item: CdzItem, durationMinutes: Double = 0.0): Long {
         val jobId: Long
         var startJob: Job? = null
         synchronized(lock) {
@@ -158,7 +156,6 @@ class CdzRepository private constructor(context: Context) {
                 stage = "В очереди",
                 itemJson = item.toJson().toString(),
                 durationMinutes = durationMinutes,
-                taskNumbers = taskNumbers?.trim()?.takeIf { it.isNotEmpty() },
             )
             _jobs.update { it + job }
             jobId = job.id
@@ -169,10 +166,7 @@ class CdzRepository private constructor(context: Context) {
         return jobId
     }
 
-    fun enqueueAutoExisting(
-        snapshot: AttemptSnapshot,
-        taskNumbers: String? = null,
-    ): Long {
+    fun enqueueAutoExisting(snapshot: AttemptSnapshot): Long {
         val jobId: Long
         var startJob: Job? = null
         synchronized(lock) {
@@ -190,7 +184,6 @@ class CdzRepository private constructor(context: Context) {
                 attemptId = snapshot.attemptId,
                 status = JobStatus.QUEUED,
                 stage = "В очереди",
-                taskNumbers = taskNumbers?.trim()?.takeIf { it.isNotEmpty() },
             )
             _jobs.update { it + job }
             jobId = job.id
@@ -259,7 +252,6 @@ class CdzRepository private constructor(context: Context) {
                             put("complete_mode", "auto")
                             put("reanswer", false)
                             put("duration_minutes", job.durationMinutes)
-                            job.taskNumbers?.let { put("task_numbers", it) }
                         }
                         bridge.call("run_auto_job", payload.toString())
                     }
@@ -271,7 +263,6 @@ class CdzRepository private constructor(context: Context) {
                             put("challenge_id", job.challengeId ?: "")
                             put("complete_mode", "auto")
                             put("reanswer", false)
-                            job.taskNumbers?.let { put("task_numbers", it) }
                         }
                         bridge.call("run_auto_job", payload.toString())
                     }

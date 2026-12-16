@@ -132,6 +132,7 @@ def _parse_iso_date(value: str, label: str) -> date:
 
 def _token_status(cdz: Any) -> dict[str, Any]:
     token = cdz.get_env("MESH_TOKEN") or cdz.get_env("MESH_JWT_TOKEN") or ""
+    refresh_token = bool(cdz.get_env("MESH_REFRESH_TOKEN"))
     refresh_link = str(
         getattr(cdz, "MESH_REFRESH_LINK", "")
         or "https://school.mos.ru/"
@@ -139,6 +140,7 @@ def _token_status(cdz: Any) -> dict[str, Any]:
     if not token:
         return {
             "has_token": False,
+            "refresh_token": refresh_token,
             "seconds_left": None,
             "expiry_text": "",
             "status": "missing",
@@ -161,6 +163,7 @@ def _token_status(cdz: Any) -> dict[str, Any]:
         label = "Токен до " + expiry
     return {
         "has_token": True,
+        "refresh_token": refresh_token,
         "seconds_left": seconds,
         "expiry_text": expiry,
         "status": status,
@@ -377,9 +380,6 @@ def configure(data_root: str) -> str:
         os.environ["CDZ_DATA_ROOT"] = str(root)
         _configured_root = str(root)
     cdz = _get_cdz()
-    # В APK остаётся только один токен: refresh-cookie больше не используется.
-    cdz.remove_env_keys(["MESH_REFRESH_TOKEN"])
-    os.environ.pop("MESH_REFRESH_TOKEN", None)
     return _ok(
         data_root=str(root),
         version=str(getattr(cdz, "__version__", "")),
@@ -414,22 +414,27 @@ def get_tokens() -> str:
             or cdz.get_env("MESH_JWT_TOKEN")
             or ""
         ),
+        refresh_token=str(cdz.get_env("MESH_REFRESH_TOKEN") or ""),
     )
 
 
 @_api
-def save_token(token: str) -> str:
+def save_token(token: str, refresh_token: str = "") -> str:
     cdz = _get_cdz()
     clean_token = _clean_token(token)
+    clean_refresh = _clean_token(refresh_token)
     old_token = cdz.get_env("MESH_TOKEN") or ""
-    changed = clean_token != old_token
-    if changed:
-        cdz.update_env_file({"MESH_TOKEN": clean_token})
-        os.environ["MESH_TOKEN"] = clean_token
-    removed_refresh = cdz.remove_env_keys(["MESH_REFRESH_TOKEN"])
-    if os.environ.pop("MESH_REFRESH_TOKEN", None) is not None:
-        removed_refresh = True
-    return _ok(**_token_status(cdz), changed=changed or removed_refresh)
+    old_refresh = cdz.get_env("MESH_REFRESH_TOKEN") or ""
+    updates: dict[str, str] = {}
+    if clean_token != old_token:
+        updates["MESH_TOKEN"] = clean_token
+    if clean_refresh != old_refresh:
+        updates["MESH_REFRESH_TOKEN"] = clean_refresh
+    if updates:
+        cdz.update_env_file(updates)
+        for key, value in updates.items():
+            os.environ[key] = value
+    return _ok(**_token_status(cdz), changed=bool(updates))
 
 
 @_api

@@ -41,17 +41,20 @@ import com.acturus1.cdzmesh.UiState
 @Composable
 fun SettingsScreen(
     state: UiState,
-    onSave: (String) -> Unit,
+    onSave: (String, String) -> Unit,
     onCheck: () -> Unit,
-    loadToken: suspend () -> String,
+    loadTokens: suspend () -> Pair<String, String>,
 ) {
     var token by rememberSaveable { mutableStateOf("") }
+    var refreshToken by rememberSaveable { mutableStateOf("") }
     var showTokens by rememberSaveable { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
 
     LaunchedEffect(Unit) {
-        token = loadToken()
+        val (storedToken, storedRefresh) = loadTokens()
+        token = storedToken
+        refreshToken = storedRefresh
         loaded = true
     }
 
@@ -105,6 +108,18 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.titleMedium,
                     color = statusContent,
                 )
+                if (status?.hasToken == true) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = if (status.refreshToken) {
+                            "Автообновление включено."
+                        } else {
+                            "Автообновление выключено."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = statusContent,
+                    )
+                }
             }
         }
 
@@ -168,14 +183,26 @@ fun SettingsScreen(
                     label = { Text("MESH_TOKEN") },
                     placeholder = { Text("cookie aupd_token") },
                     supportingText = {
-                        Text("Один токен, без refresh-cookie.")
+                        Text("Можно вставить значение с префиксом Bearer.")
                     },
                     visualTransformation = transformation,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = refreshToken,
+                    onValueChange = { refreshToken = it },
+                    label = { Text("MESH_REFRESH_TOKEN (необязательно)") },
+                    placeholder = { Text("cookie aupd_refresh_token") },
+                    supportingText = {
+                        Text("Нужен для автообновления токена.")
+                    },
+                    visualTransformation = transformation,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Button(
-                    onClick = { onSave(token) },
+                    onClick = { onSave(token, refreshToken) },
                     enabled = token.isNotBlank() && !state.tokenSaving,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -194,8 +221,8 @@ fun SettingsScreen(
 
         Text(
             text = "Токен хранится только на этом устройстве. Ссылка для " +
-                "получения токена открывается в браузере: войди в МЭШ и " +
-                "скопируй значение cookie aupd_token.",
+                "получения cookie открывается в браузере: войди в МЭШ и " +
+                "скопируй aupd_token.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

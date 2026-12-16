@@ -55,14 +55,12 @@ fun CdzListScreen(
     onPreset: (PeriodPreset) -> Unit,
     onLoad: () -> Unit,
     onManual: (CdzItem) -> Unit,
-    onAuto: (CdzItem, Double, String?) -> Unit,
+    onAuto: (CdzItem, Double) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var manualCandidate by remember { mutableStateOf<CdzItem?>(null) }
     var autoCandidate by remember { mutableStateOf<CdzItem?>(null) }
     var autoMinutes by rememberSaveable { mutableStateOf("10") }
-    var autoFrom by rememberSaveable { mutableStateOf("") }
-    var autoTo by rememberSaveable { mutableStateOf("") }
     var autoError by remember { mutableStateOf<String?>(null) }
 
     val tokenUsable = state.tokenStatus?.isUsable == true
@@ -259,29 +257,25 @@ fun CdzListScreen(
                             }
                         } else {
                             Spacer(Modifier.height(12.dp))
-                            Button(
-                                onClick = {
-                                    autoCandidate = item
-                                    autoError = null
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(52.dp),
-                            ) {
-                                Text(
-                                    text = "Авторешение",
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            OutlinedButton(
-                                onClick = { manualCandidate = item },
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    text = "Решить самому",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                OutlinedButton(
+                                    onClick = { manualCandidate = item },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Решить тест")
+                                }
+                                Button(
+                                    onClick = {
+                                        autoCandidate = item
+                                        autoError = null
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Авторешение")
+                                }
                             }
                         }
                     }
@@ -335,51 +329,6 @@ fun CdzListScreen(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = autoFrom,
-                            onValueChange = { value ->
-                                if (value.length <= 3 &&
-                                    value.all { it.isDigit() }
-                                ) {
-                                    autoFrom = value
-                                    autoError = null
-                                }
-                            },
-                            label = { Text("С задания") },
-                            placeholder = { Text("1") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Number,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        )
-                        OutlinedTextField(
-                            value = autoTo,
-                            onValueChange = { value ->
-                                if (value.length <= 3 &&
-                                    value.all { it.isDigit() }
-                                ) {
-                                    autoTo = value
-                                    autoError = null
-                                }
-                            },
-                            label = { Text("По задание") },
-                            placeholder = { Text("все") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Number,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Пусто — все задания. Например: с 3 по 7.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = autoMinutes,
                         onValueChange = { value ->
@@ -418,33 +367,10 @@ fun CdzListScreen(
                             .toDoubleOrNull()
                         if (minutes == null || minutes < 0.0 || minutes > 240.0) {
                             autoError = "Укажи число от 0 до 240."
-                            return@TextButton
-                        }
-
-                        val fromText = autoFrom.trim()
-                        val toText = autoTo.trim()
-                        val range: String?
-                        if (fromText.isEmpty() && toText.isEmpty()) {
-                            range = null
-                        } else if (fromText.isEmpty() || toText.isEmpty()) {
-                            autoError = "Укажи оба номера или оставь поля пустыми."
-                            return@TextButton
                         } else {
-                            val from = fromText.toIntOrNull()
-                            val to = toText.toIntOrNull()
-                            if (from == null || to == null || from < 1 || to < 1) {
-                                autoError = "Номера заданий начинаются с 1."
-                                return@TextButton
-                            }
-                            if (from > to) {
-                                autoError = "Начало не может быть больше конца."
-                                return@TextButton
-                            }
-                            range = if (from == to) "$from" else "$from-$to"
+                            autoCandidate = null
+                            onAuto(item, minutes)
                         }
-
-                        autoCandidate = null
-                        onAuto(item, minutes, range)
                     },
                 ) {
                     Text("Запустить")

@@ -75,7 +75,7 @@ ROOT = _resolve_root()
 ENV_PATH = ROOT / ".env"
 load_dotenv(ENV_PATH)
 
-__version__ = "2.5.0"
+__version__ = "2.4.0"
 _CONFIG_LOCK = threading.RLock()
 _DATA_LOCK = threading.RLock()
 
@@ -406,50 +406,6 @@ def update_env_file(updates: dict[str, str]) -> None:
                 except OSError:
                     pass
         logger.info("Файл .env обновлён: %s", ", ".join(updates))
-
-
-def remove_env_keys(keys: Iterable[str]) -> bool:
-    """Удалить ключи из .env, сохранив остальные строки.
-
-    Возвращает True, если хотя бы один ключ действительно был удалён.
-    """
-    key_set = set(keys)
-    if not key_set:
-        return False
-    with _CONFIG_LOCK:
-        if not ENV_PATH.exists():
-            return False
-        lines = ENV_PATH.read_text(encoding="utf-8").splitlines()
-        result: list[str] = []
-        removed = False
-        for line in lines:
-            match = re.match(r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
-            if match and match.group(2) in key_set:
-                removed = True
-                continue
-            result.append(line)
-        if not removed:
-            return False
-
-        content = "\n".join(result).rstrip("\n") + "\n"
-        tmp_path = ENV_PATH.with_name(
-            f"{ENV_PATH.name}.tmp-{os.getpid()}-{threading.get_ident()}"
-        )
-        try:
-            tmp_path.write_text(content, encoding="utf-8")
-            try:
-                os.chmod(tmp_path, ENV_PATH.stat().st_mode)
-            except OSError:
-                pass
-            os.replace(tmp_path, ENV_PATH)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-        logger.info("Из .env удалены ключи: %s", ", ".join(sorted(key_set)))
-        return True
 
 
 def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
