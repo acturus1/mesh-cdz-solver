@@ -19,25 +19,29 @@
 Python-логика `cdz.py` и мост `cdz_mobile.py` встроены через Chaquopy,
 поэтому Python на телефоне не нужен.
 
-Сейчас APK собирается в debug-варианте: релизный ключ пока не настроен,
-поэтому автоматической публикации Android-сборки в GitHub Releases нет.
-Debug APK подходит для установки на своё устройство (Android 7.0+, arm64).
+Релизный ключ пока не настроен, поэтому автоматической публикации
+Android-сборки в GitHub Releases нет. Для установки на своё устройство
+(Android 7.0+, arm64) собирай release-вариант: он сжат R8, ресурсы
+урезаны, а native-библиотеки упакованы в APK со сжатием (~15 МБ вместо
+~35 МБ у debug).
 
 Сборка:
 
 ```bash
 cd android
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
 Если Gradle-обёртки нет или Android SDK не найден, укажи путь к SDK:
 
 ```bash
-ANDROID_HOME=/path/to/android-sdk ./gradlew assembleDebug
+ANDROID_HOME=/path/to/android-sdk ./gradlew assembleRelease
 ```
 
-Готовый файл: `android/app/build/outputs/apk/debug/app-debug.apk`.
+Готовый файл: `android/app/build/outputs/apk/release/app-release.apk`.
 Скопируй его на телефон и разреши установку из неизвестного источника.
+Для отладки можно собрать `assembleDebug` — получится
+`android/app/build/outputs/apk/debug/app-debug.apk`, но он заметно больше.
 
 При первом запуске нажми **«Токен»** в правом верхнем углу (или «Указать
 токен» на главном экране), вставь `MESH_TOKEN` и при возможности
@@ -62,11 +66,14 @@ ANDROID_HOME=/path/to/android-sdk ./gradlew assembleDebug
 Токен, `.env`, попытки и логи хранятся во внутреннем каталоге приложения;
 при удалении приложения они удаляются.
 
-APK пока не подписан релизным ключом и не публикуется автоматически.
-Debug-сборка подписывается одноразовым отладочным ключом: для будущего
-релиза понадобится свой keystore (в репозиторий его не кладут). После
-перехода на релизную подпись приложение придётся один раз удалить и
-установить заново.
+Пока не настроен релизный keystore, `assembleRelease` подписывает APK
+отладочным ключом — установить на телефон можно, публиковать в Google Play
+нельзя. Для будущего релиза достаточно задать `storeFile`, `storePassword`,
+`keyAlias` и `keyPassword` в `android/keystore.properties` или в переменных
+`CDZ_KEYSTORE_FILE`, `CDZ_KEYSTORE_PASSWORD`, `CDZ_KEY_ALIAS`,
+`CDZ_KEY_PASSWORD` — сборка сама переключится на релизную подпись.
+Сам keystore в репозиторий не кладут. После смены подписи приложение надо
+один раз удалить и установить заново.
 
 ## Запуск из исходников
 

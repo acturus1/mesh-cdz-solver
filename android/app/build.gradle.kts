@@ -47,6 +47,12 @@ android {
         }
     }
 
+    androidResources {
+        // Материалы AndroidX тянут переводы десятков языков; приложению
+        // достаточно русского и английского.
+        localeFilters += listOf("ru", "en")
+    }
+
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
@@ -65,13 +71,18 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
+            // Без релизного ключа собираем сжатый APK с отладочной
+            // подписью, чтобы его можно было установить на телефон.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
             }
         }
     }
@@ -88,6 +99,11 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        // Сжимать .so внутри APK: файл для передачи становится меньше,
+        // но при установке библиотеки распаковываются в память устройства.
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -131,7 +147,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
