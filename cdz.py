@@ -26,7 +26,6 @@
 
 Данные для авторизации берутся из .env:
   MESH_TOKEN          — токен school.mos.ru (cookie aupd_token)
-  MESH_REFRESH_TOKEN  — refresh-token для автообновления (необязательно)
   PROFILE_ID          — id профиля ученика (необязательно, берётся из токена)
   PERSON_ID           — guid ученика (необязательно, берётся из токена)
 """
@@ -81,7 +80,8 @@ _DATA_LOCK = threading.RLock()
 
 DIARY_BASE = "https://school.mos.ru"
 UCHEBNIK_BASE = "https://uchebnik.mos.ru"
-MESH_REFRESH_URL = f"{DIARY_BASE}/v3/token/refresh"
+MESH_TOKEN_REFRESH_URL = f"{DIARY_BASE}/v2/token/refresh"
+MESH_REFRESH_SUBSYSTEMS = ("2", "familyweb")
 MESH_REFRESH_LINK = (
     "https://school.mos.ru/?backUrl="
     "https%3A%2F%2Fschool.mos.ru%2Fv2%2Ftoken%2Frefresh"
@@ -317,20 +317,10 @@ def validate_auth_token(value: str, name: str) -> str:
                 f"в позиции {position}"
             )
         if "…" in text:
-            cookie_name = (
-                "aupd_refresh_token"
-                if name == "MESH_REFRESH_TOKEN"
-                else "aupd_token"
-            )
             hint = (
                 "\nПохоже, значение скопировано не полностью: в DevTools "
                 "длинное значение cookie отображается с многоточием. "
-                f"Скопируй cookie {cookie_name} целиком заново."
-            )
-        elif name == "MESH_REFRESH_TOKEN":
-            hint = (
-                "\nСкопируй полное значение cookie aupd_refresh_token "
-                "из DevTools и замени MESH_REFRESH_TOKEN в .env."
+                "Скопируй cookie aupd_token целиком заново."
             )
         else:
             hint = (
@@ -347,7 +337,8 @@ def jwt_payload(token: str) -> dict[str, Any]:
     try:
         part = token.split(".")[1]
         part += "=" * (-len(part) % 4)
-        return json.loads(base64.urlsafe_b64decode(part))
+        data = json.loads(base64.urlsafe_b64decode(part))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -467,84 +458,139 @@ def update_env_file(updates: dict[str, str]) -> None:
         logger.info("Файл .env обновлён: %s", ", ".join(updates))
 
 
-def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
-    """Обновить aupd_token через refresh-token и вернуть новую пару."""
-    refresh_token = validate_auth_token(
-        refresh_token, "MESH_REFRESH_TOKEN"
-    )
+def _looks_like_jwt(value: str) -> bool:
+    text = value.strip()
+    if not 40 <= len(text) <= 16384:
+        return False
+    if any(
+        ord(char) <= 0x20 or ord(char) == 0x7F or char == ";"
+        for char in text
+    ):
+        return False
+    parts = text.split(".")
+    return len(parts) == 3 and all(parts) and bool(jwt_payload(text))
+
+
+def extract_refreshed_token(raw: str) -> str:
+    """Достать новый JWT из ответа /v2/token/refresh (текст или JSON)."""
+    text = (raw or "").strip().lstrip("\ufeff")
+    if not text or len(text) > 16384:
+        return ""
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        for key in ("token", "aupd_token", "accessToken", "access_token"):
+            candidate = data.get(key)
+            if isinstance(candidate, str):
+                candidate = candidate.strip()
+                if _looks_like_jwt(candidate):
+                    return candidate
+        return ""
+    if text.startswith('"') and text.endswith('"'):
+        try:
+            unquoted = json.loads(text)
+        except ValueError:
+            unquoted = text.strip('"').strip()
+        if isinstance(unquoted, str):
+            text = unquoted.strip()
+    return text if _looks_like_jwt(text) else ""
+
+
+def refresh_mesh_token(
+    token: str,
+    *,
+    profile_id: str | None = None,
+    role_id: str = "1",
+    subsystems: tuple[str, ...] = MESH_REFRESH_SUBSYSTEMS,
+    timeout: int = 30,
+) -> str:
+    """Продлить aupd_token через GET /v2/token/refresh с Bearer-токеном."""
+    token = validate_auth_token(token, "MESH_TOKEN")
+    role_id = str(role_id or "1").strip()
+    if not re.fullmatch(r"[0-9]{1,12}", role_id):
+        role_id = "1"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Authorization": f"Bearer {token}",
+        "X-Mes-Subsystem": "familyweb",
+        "X-Mes-RoleId": role_id,
+        "Profile-Type": "student",
+    }
+    if profile_id and str(profile_id).strip():
+        headers["Profile-Id"] = str(profile_id).strip()
+
     session = requests.Session()
-    session.headers.update(
-        {
-            "User-Agent": USER_AGENT,
-            "Accept": "application/json",
-            "Origin": DIARY_BASE,
-            "Referer": f"{DIARY_BASE}/diary/schedules/day",
-        }
-    )
-    try:
-        resp = session.post(
-            MESH_REFRESH_URL,
-            cookies={"aupd_refresh_token": refresh_token},
-            data={},
-            timeout=30,
+    last_status: int | None = None
+    got_invalid_body = False
+    tried: list[str] = []
+    for subsystem in subsystems or ("2",):
+        subsystem = str(subsystem or "").strip()
+        if not subsystem or subsystem in tried:
+            continue
+        tried.append(subsystem)
+        try:
+            resp = session.get(
+                MESH_TOKEN_REFRESH_URL,
+                params={"roleId": role_id, "subsystem": subsystem},
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise CdzError(f"Не удалось обновить токен: {exc}") from exc
+        status = getattr(resp, "status_code", 0)
+        if not (getattr(resp, "ok", False) and 200 <= status < 300):
+            last_status = status
+            logger.debug(
+                "Обновление MESH_TOKEN: HTTP %s (subsystem=%s)",
+                status,
+                subsystem,
+            )
+            continue
+        raw_text = resp.text if isinstance(resp.text, str) else ""
+        new_token = extract_refreshed_token(raw_text)
+        if not new_token:
+            got_invalid_body = True
+            logger.debug(
+                "Обновление MESH_TOKEN: некорректный ответ (subsystem=%s)",
+                subsystem,
+            )
+            continue
+        new_token = validate_auth_token(new_token, "MESH_TOKEN")
+        if not jwt_payload(new_token):
+            got_invalid_body = True
+            continue
+        logger.info(
+            "Токен MESH_TOKEN обновлён через /v2/token/refresh, "
+            "действует до %s",
+            token_expiry_text(new_token),
         )
-    except (UnicodeEncodeError, ValueError) as exc:
-        raise CdzError(
-            "Не удалось обновить токен: MESH_REFRESH_TOKEN содержит "
-            "недопустимые для HTTP-заголовка символы. Проверь, что "
-            "значение cookie aupd_refresh_token скопировано полностью."
-        ) from exc
-    except requests.RequestException as exc:
-        raise CdzError(f"Не удалось обновить токен: {exc}") from exc
-    if not resp.ok:
+        return new_token
+
+    if last_status is not None:
         logger.warning(
-            "Обновление MESH_TOKEN не удалось: HTTP %s", resp.status_code
+            "Обновление MESH_TOKEN не удалось: HTTP %s", last_status
         )
         raise CdzError(
             "Не удалось автоматически обновить MESH_TOKEN "
-            f"(HTTP {resp.status_code}). Открой ссылку для обновления "
-            f"токена и обнови cookies aupd_token/aupd_refresh_token:\n"
+            f"(HTTP {last_status}). Открой ссылку для обновления "
+            f"токена и скопируй новый aupd_token:\n"
             f"{MESH_REFRESH_LINK}"
         )
-    try:
-        data = resp.json()
-    except ValueError:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    nested = data.get("user_authentication_for_mobile_response")
-    if isinstance(nested, dict):
-        data = nested
-    access_token = (
-        data.get("access_token")
-        or data.get("mesh_access_token")
-        or data.get("token")
-        or resp.cookies.get("aupd_token")
-        or session.cookies.get("aupd_token")
-    )
-    new_refresh = (
-        data.get("refresh_token")
-        or data.get("mesh_refresh_token")
-        or resp.cookies.get("aupd_refresh_token")
-        or session.cookies.get("aupd_refresh_token")
-        or refresh_token
-    )
-    if not isinstance(access_token, str) or not access_token:
-        raise CdzError("Сервер обновления токена не вернул access_token.")
-    access_token = validate_auth_token(access_token, "MESH_TOKEN")
-    if not jwt_payload(access_token):
-        raise CdzError("Сервер обновления токена вернул некорректный токен.")
-    if not isinstance(new_refresh, str) or not new_refresh:
-        new_refresh = refresh_token
-    else:
-        new_refresh = validate_auth_token(
-            new_refresh, "MESH_REFRESH_TOKEN"
+    if got_invalid_body:
+        raise CdzError(
+            "Сервер обновления токена вернул некорректный ответ. "
+            f"Открой ссылку для обновления токена и скопируй новый "
+            f"aupd_token:\n{MESH_REFRESH_LINK}"
         )
-    logger.info(
-        "Токен MESH_TOKEN обновлён через refresh-token, действует до %s",
-        token_expiry_text(access_token),
+    raise CdzError(
+        "Не удалось обновить токен: не заданы подсистемы запроса."
     )
-    return access_token, new_refresh
 
 
 def fetch_profile_id_from_token(token: str) -> str:
@@ -594,7 +640,7 @@ def fetch_profile_id_from_token(token: str) -> str:
 
 
 def load_config(*, allow_refresh: bool = True) -> Config:
-    """Загрузить конфиг, сериализуя обновление одноразового refresh-токена."""
+    """Загрузить конфиг, сериализуя автообновление токена."""
     with _CONFIG_LOCK:
         return _load_config(allow_refresh=allow_refresh)
 
@@ -608,27 +654,26 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
             f"{MESH_REFRESH_LINK}"
         )
     token = validate_auth_token(token, "MESH_TOKEN")
-
-    refresh_token = get_env("MESH_REFRESH_TOKEN")
+    payload = jwt_payload(token)
     seconds_left = token_seconds_left(token)
     if (
         seconds_left is not None
         and seconds_left <= TOKEN_REFRESH_MARGIN_SECONDS
     ):
-        if allow_refresh and refresh_token:
+        if allow_refresh:
             logger.info(
                 "MESH_TOKEN истекает через %s с — обновляю", seconds_left
             )
             try:
-                token, refresh_token = refresh_mesh_tokens(refresh_token)
-                update_env_file(
-                    {
-                        "MESH_TOKEN": token,
-                        "MESH_REFRESH_TOKEN": refresh_token,
-                    }
+                profile_hint = (
+                    extract_profile_id(payload)
+                    or get_env("PROFILE_ID")
+                    or get_env("MESH_STUDENT_ID")
                 )
+                token = refresh_mesh_token(token, profile_id=profile_hint)
+                update_env_file({"MESH_TOKEN": token})
                 os.environ["MESH_TOKEN"] = token
-                os.environ["MESH_REFRESH_TOKEN"] = refresh_token
+                payload = jwt_payload(token)
                 seconds_left = token_seconds_left(token)
                 print(
                     "Токен MESH_TOKEN автоматически обновлён "
@@ -645,22 +690,21 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
         elif seconds_left <= 30:
             raise CdzError(
                 "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
-                "обнови cookie aupd_token/aupd_refresh_token:\n"
+                "скопируй новый aupd_token:\n"
                 f"{MESH_REFRESH_LINK}"
             )
         else:
             logger.warning(
                 "MESH_TOKEN скоро истечёт (через %s с); "
-                "MESH_REFRESH_TOKEN не задан",
+                "автообновление отключено",
                 seconds_left,
             )
 
-    payload = jwt_payload(token)
     exp = payload.get("exp")
     if exp and int(exp) <= int(time.time()) + 30:
         raise CdzError(
             "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
-            "скопируй новые cookie aupd_token/aupd_refresh_token:\n"
+            "скопируй новый aupd_token:\n"
             f"{MESH_REFRESH_LINK}"
         )
 
