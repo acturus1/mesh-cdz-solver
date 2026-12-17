@@ -1,0 +1,317 @@
+"""Офлайн-тесты диагностики preview-ответов без реальной сети."""
+
+from __future__ import annotations
+
+import io
+import sys
+import time
+import unittest
+import urllib.parse
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import cdz  # noqa: E402
+
+
+def make_auth() -> cdz.UchebnikSession:
+    return cdz.UchebnikSession(
+        token="preview-token",
+        profile_id="profile-1",
+        user_id="user-1",
+    )
+
+
+def make_real_task() -> dict:
+    return {
+        "id": 802670213,
+        "answer": {
+            "type": "answer/single",
+            "options": [
+                {"id": "opt-1"},
+                {"id": "opt-2"},
+            ],
+        },
+    }
+
+
+def make_result(
+    *,
+    feedback: dict | None = None,
+    right_answer: dict | None = None,
+) -> dict:
+    task: dict = {
+        "id": 802670213,
+        "answer": {
+            "type": "answer/single",
+            "right_answer": right_answer or {"id": None},
+            "reference_right_answer": None,
+        },
+        "answer_feedback": feedback or {"type": "JUST_CORRECTNESS"},
+    }
+    return {"results": [{"challenge_tasks": [task]}]}
+
+
+class AnswerValueTest(unittest.TestCase):
+    def test_stub_values_are_empty(self) -> None:
+        for value in (
+            None,
+            "",
+            "   ",
+            [],
+            {},
+            {"id": None},
+            {"ids": []},
+            {"match": {}},
+            {"@answer_type": "answer/single", "id": None},
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(cdz._has_answer_value(value))
+
+    def test_real_values_are_detected(self) -> None:
+        for value in (
+            "opt-1",
+            0,
+            {"id": "opt-1"},
+            {"number": [0]},
+            {"cells": {"1": {"0": ["3"]}}},
+        ):
+            with self.subTest(value=value):
+                self.assertTrue(cdz._has_answer_value(value))
+
+
+class ExtractPreviewAnswersTest(unittest.TestCase):
+    def test_extracts_feedback_correct_answer(self) -> None:
+        tasks = {"802670213": make_real_task()}
+        result = make_result(
+            feedback={
+                "type": "SHOW_CORRECT_ANSWER",
+                "correctness": "INCORRECT",
+                "correct_answer": {"id": "opt-2"},
+            }
+        )
+        self.assertEqual(
+            cdz.extract_preview_answers(result, tasks),
+            {
+                "802670213": {
+                    "@answer_type": "answer/single",
+                    "id": "opt-2",
+                }
+            },
+        )
+
+    def test_falls_back_to_right_answer(self) -> None:
+        tasks = {"802670213": make_real_task()}
+        result = make_result(right_answer={"id": "opt-1"})
+        self.assertEqual(
+            cdz.extract_preview_answers(result, tasks),
+            {
+                "802670213": {
+                    "@answer_type": "answer/single",
+                    "id": "opt-1",
+                }
+            },
+        )
+
+    def test_stub_right_answer_is_ignored_silently(self) -> None:
+        tasks = {"802670213": make_real_task()}
+        output = io.StringIO()
+        with redirect_stdout(output):
+            answers = cdz.extract_preview_answers(
+                make_result(), tasks
+            )
+        self.assertEqual(answers, {})
+        self.assertEqual(output.getvalue(), "")
+
+    def test_invalid_primary_answer_prints_reason(self) -> None:
+        tasks = {"802670213": make_real_task()}
+        result = make_result(
+            feedback={
+                "type": "SHOW_CORRECT_ANSWER",
+                "correct_answer": {"id": "missing-option"},
+            }
+        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            answers = cdz.extract_preview_answers(result, tasks)
+        self.assertEqual(answers, {})
+        self.assertIn("Preview-ответ для задания 802670213", output.getvalue())
+
+
+class SummarizePreviewResultTest(unittest.TestCase):
+    def test_summary_has_feedback_types_without_answers(self) -> None:
+        result = {
+            "results": [
+                {
+                    "challenge_tasks": [
+                        {
+                            "id": 1,
+                            "answer_feedback": {
+                                "type": "JUST_CORRECTNESS",
+                                "correct_answer": {"id": "secret"},
+                            },
+                        },
+                        {
+                            "id": 2,
+                            "answer_feedback": {
+                                "type": "SHOW_CORRECT_ANSWER",
+                                "correct_answer": {"id": "secret"},
+                            },
+                        },
+                    ]
+                }
+            ]
+        }
+        summary = cdz.summarize_preview_result(result)
+        self.assertIn("заданий 2", summary)
+        self.assertIn("JUST_CORRECTNESS×1", summary)
+        self.assertIn("SHOW_CORRECT_ANSWER×1", summary)
+        self.assertIn("correct_answer: 2", summary)
+        self.assertNotIn("secret", summary)
+
+    def test_unavailable_result(self) -> None:
+        self.assertEqual(
+            cdz.summarize_preview_result(None), "результат недоступен"
+        )
+
+    def test_unknown_shape_lists_top_level_keys(self) -> None:
+        summary = cdz.summarize_preview_result({"tasks": []})
+        self.assertIn("0 заданий", summary)
+        self.assertIn("tasks", summary)
+
+
+class PreviewTargetTest(unittest.TestCase):
+    def _response(self, status: int, location: str = "") -> SimpleNamespace:
+        return SimpleNamespace(
+            status_code=status,
+            headers={"Location": location} if location else {},
+        )
+
+    def test_redirect_params_are_preserved_for_player(self) -> None:
+        query = urllib.parse.urlencode(
+            {
+                "actor": '{"objectType":"Agent"}',
+                "registration": "reg-1",
+                "activityId": (
+                    "https://uchebnik.mos.ru/exam/challenge/157396635"
+                ),
+                "context": "ctx.jwt",
+                "mode": "preview_olympiad",
+            }
+        )
+        location = f"/exam/challenge/157396635?{query}"
+        session = mock.MagicMock()
+        session.get.return_value = self._response(302, location)
+        auth = make_auth()
+        with mock.patch.object(cdz, "ensure_uchebnik_token"):
+            target = cdz.create_preview_target(session, auth, "494976")
+
+        self.assertIsNotNone(target)
+        preview_id, player = target
+        self.assertEqual(preview_id, "157396635")
+        self.assertEqual(player["actor"], '{"objectType":"Agent"}')
+        self.assertEqual(player["registration"], "reg-1")
+        self.assertEqual(
+            player["activityId"],
+            "https://uchebnik.mos.ru/exam/challenge/157396635",
+        )
+        self.assertEqual(player["context"], "ctx.jwt")
+        args, kwargs = session.get.call_args
+        self.assertEqual(args[0], cdz.PREVIEW_URL.format(spec_id=494976))
+        self.assertEqual(kwargs["params"], {"mode": cdz.PREVIEW_MODE})
+        self.assertFalse(kwargs["allow_redirects"])
+
+    def test_start_preview_attempt_uses_parsed_player(self) -> None:
+        player = {
+            "actor": "actor-1",
+            "registration": "reg-1",
+            "activityId": "https://uchebnik.mos.ru/exam/challenge/1",
+            "context": "ctx.jwt",
+        }
+        with mock.patch.object(
+            cdz, "start_attempt", return_value={"id": 1}
+        ) as start:
+            cdz.start_preview_attempt(
+                object(), make_auth(), "1", player
+            )
+        args = start.call_args.args
+        self.assertEqual(args[2], "1")
+        self.assertEqual(args[3], player)
+
+    def test_start_preview_attempt_keeps_defaults_without_params(self) -> None:
+        with mock.patch.object(
+            cdz, "start_attempt", return_value={"id": 1}
+        ) as start:
+            cdz.start_preview_attempt(object(), make_auth(), "42")
+        payload = start.call_args.args[3]
+        self.assertEqual(payload["actor"], "")
+        self.assertEqual(payload["registration"], "")
+        self.assertEqual(payload["context"], "")
+        self.assertEqual(
+            payload["activityId"],
+            "https://uchebnik.mos.ru/exam/challenge/42",
+        )
+
+
+class FetchPreviewAnswersRetryTest(unittest.TestCase):
+    def test_retries_until_answers_appear(self) -> None:
+        good_result = make_result(
+            feedback={
+                "type": "SHOW_CORRECT_ANSWER",
+                "correct_answer": {"id": "opt-2"},
+            }
+        )
+        tasks = {"802670213": make_real_task()}
+        with (
+            mock.patch.object(
+                cdz,
+                "fetch_attempt_result",
+                side_effect=[None, good_result],
+            ) as fetch,
+            mock.patch.object(
+                cdz, "fetch_task_answers", return_value=None
+            ) as fallback,
+            mock.patch.object(cdz.time, "sleep") as sleep,
+        ):
+            answers, result, summary = (
+                cdz.fetch_preview_answers_with_retry(
+                    object(), make_auth(), "157396635", 428299999,
+                    tasks, retries=3, retry_delay=0.5,
+                )
+            )
+
+        self.assertEqual(answers["802670213"]["id"], "opt-2")
+        self.assertEqual(result, good_result)
+        self.assertIn("correct_answer: 1", summary)
+        self.assertEqual(fetch.call_count, 2)
+        fallback.assert_called_once()
+        sleep.assert_called_once_with(0.5)
+
+    def test_reports_feedback_types_when_no_answers(self) -> None:
+        result = make_result()
+        tasks = {"802670213": make_real_task()}
+        with (
+            mock.patch.object(
+                cdz, "fetch_attempt_result", return_value=result
+            ),
+            mock.patch.object(cdz.time, "sleep"),
+        ):
+            answers, _result, summary = (
+                cdz.fetch_preview_answers_with_retry(
+                    object(), make_auth(), "157396635", 428299999,
+                    tasks, retries=3, retry_delay=0.1,
+                )
+            )
+
+        self.assertEqual(answers, {})
+        self.assertIn("JUST_CORRECTNESS×1", summary)
+        self.assertIn("correct_answer: 0", summary)
+
+
+if __name__ == "__main__":
+    unittest.main()

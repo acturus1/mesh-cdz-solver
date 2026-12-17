@@ -119,6 +119,7 @@ PREVIEW_URL = (
     f"{REST_SECURE}/challenge/specification/{{spec_id}}/preview"
 )
 PREVIEW_MODE = "preview_olympiad"
+TASK_ANSWERS_URL = f"{REST_SECURE}/challenge/task/answers"
 ANSWER_BANK_PATH = ROOT / "answers" / "task_answers.json"
 WRONG_ANSWERS_PATH = ROOT / "answers" / "wrong_answers.json"
 LIBRARY_SEARCH_URL = f"{UCHEBNIK_BASE}/search/api/v2/materials"
@@ -1374,8 +1375,15 @@ def api_get_json(
     if resp.status_code == 401:
         refresh_uchebnik_session(session, auth)
         resp = session.get(url, headers=test_headers(auth), timeout=30)
-    if allow_forbidden and resp.status_code == 403:
-        return None
+    if resp.status_code == 403:
+        body = re.sub(r"\s+", " ", (resp.text or "")).strip()[:300]
+        logger.info(
+            "%s: HTTP 403%s",
+            what,
+            f": {body}" if body else "",
+        )
+        if allow_forbidden:
+            return None
     check_response(resp, what)
     try:
         data = resp.json()
@@ -1469,10 +1477,16 @@ def summarize_attempts(
     *,
     used_amount_attempt: int | None = None,
     max_amount_attempt: int | None = None,
+    open_attempt_id: Any = None,
+    open_attempt_started_at: str | None = None,
+    number_of_attempt: int | None = None,
 ) -> dict[str, Any]:
     """Свести попытки ЦДЗ: количество, баллы и статус."""
     completed = [a for a in attempts if a.get("complete_attempt")]
     open_attempts = [a for a in attempts if not a.get("complete_attempt")]
+    open_id = _int_or_none(open_attempt_id)
+    if open_attempt_id is not None and open_id is None:
+        open_id = open_attempt_id
 
     scored: list[tuple[float, int, int, dict[str, Any]]] = []
     for attempt in completed:
@@ -1514,11 +1528,17 @@ def summarize_attempts(
         used = len(attempts)
     else:
         used = max(used, len(attempts))
+    started = _int_or_none(number_of_attempt)
+    if started is not None:
+        used = max(used, started)
     max_attempts = _int_or_none(max_amount_attempt)
     if max_attempts is not None and max_attempts <= 0:
         max_attempts = None
 
-    if open_attempts:
+    open_count = len(open_attempts)
+    if open_id is not None:
+        open_count = max(open_count, 1)
+    if open_count:
         status, status_text = "open", "открыта"
     elif completed:
         status, status_text = "completed", "выполнено"
@@ -1530,7 +1550,9 @@ def summarize_attempts(
         "attempts_used": used,
         "attempts_max": max_attempts,
         "completed_count": len(completed),
-        "open_count": len(open_attempts),
+        "open_count": open_count,
+        "open_attempt_id": open_id,
+        "open_attempt_started_at": open_attempt_started_at,
         "best_got": best_got,
         "best_max": best_max,
         "last_got": last_got,
@@ -1555,10 +1577,14 @@ def fetch_cdz_progress(
     if not challenge_id:
         raise CdzError("Не удалось определить challenge_id ЦДЗ.")
     overview = fetch_my_attempts_overview(session, auth, challenge_id)
+    info = get_challenge_info(session, auth, challenge_id) or {}
     summary = summarize_attempts(
         overview["attempts"],
         used_amount_attempt=overview["used_amount_attempt"],
         max_amount_attempt=overview["max_amount_attempt"],
+        open_attempt_id=info.get("last_attempt_id"),
+        open_attempt_started_at=info.get("last_attempt_started_at"),
+        number_of_attempt=info.get("number_of_attempt"),
     )
     summary["challenge_id"] = challenge_id
     return summary
@@ -1620,6 +1646,28 @@ def fetch_attempt_result(
             attempt_id=attempt_id,
         ),
         "Не удалось получить результаты попытки",
+        allow_forbidden=True,
+    )
+
+
+def fetch_task_answers(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+    attempt_id: Any,
+) -> dict[str, Any] | None:
+    """Резервный read-only ответ по заданиям попытки."""
+    query = urllib.parse.urlencode(
+        {
+            "challenge_id": str(challenge_id),
+            "challenge_attempt_id": str(attempt_id),
+        }
+    )
+    return api_get_json(
+        session,
+        auth,
+        f"{TASK_ANSWERS_URL}?{query}",
+        "Не удалось получить ответы попытки",
         allow_forbidden=True,
     )
 
@@ -1710,12 +1758,54 @@ def find_test_specifications(
     return sorted(found.values(), key=rank)
 
 
-def create_preview_challenge(
+def _has_answer_value(value: Any) -> bool:
+    """Проверить, что поле ответа не пустая заглушка."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, dict):
+        return any(
+            key != "@answer_type" and _has_answer_value(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_answer_value(item) for item in value)
+    return bool(value)
+
+
+def _preview_candidate_payloads(
+    task: dict[str, Any],
+) -> list[tuple[dict[str, Any], str, bool]]:
+    """Кандидаты правильного ответа из preview-результата."""
+    candidates: list[tuple[dict[str, Any], str, bool]] = []
+    feedback = task.get("answer_feedback") or {}
+    correct = feedback.get("correct_answer")
+    if isinstance(correct, dict) and _has_answer_value(correct):
+        candidates.append((correct, "answer_feedback.correct_answer", True))
+
+    task_correct = task.get("correct_answer")
+    if isinstance(task_correct, dict) and _has_answer_value(task_correct):
+        candidates.append((task_correct, "correct_answer", False))
+
+    answer = task.get("answer") or {}
+    for key in ("right_answer", "reference_right_answer"):
+        value = answer.get(key)
+        if isinstance(value, dict) and _has_answer_value(value):
+            candidates.append((value, f"answer.{key}", False))
+    return candidates
+
+
+def create_preview_target(
     session: requests.Session,
     auth: UchebnikSession,
     spec_id: Any,
-) -> str | None:
-    """Создать preview-чемпионат по спецификации и вернуть его id."""
+) -> tuple[str, dict[str, str]] | None:
+    """Создать preview-чемпионат и вернуть его id и параметры страницы."""
     ensure_uchebnik_token(session, auth)
     url = PREVIEW_URL.format(spec_id=spec_id)
     resp = session.get(
@@ -1750,29 +1840,65 @@ def create_preview_challenge(
             f"{location[:200]}"
         )
         return None
-    return match.group(1)
+
+    preview_id = match.group(1)
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+    params = {
+        key: values[0] for key, values in query.items() if values
+    }
+    player = {
+        "actor": params.get("actor", ""),
+        "registration": params.get("registration", ""),
+        "activityId": params.get("activityId")
+        or f"{UCHEBNIK_BASE}/exam/challenge/{preview_id}",
+        "context": params.get("context", ""),
+    }
+    logger.debug(
+        "Preview target: spec_id=%s, preview_id=%s, параметры адреса: %s",
+        spec_id,
+        preview_id,
+        ", ".join(sorted(params)) or "нет",
+    )
+    return preview_id, player
+
+
+def create_preview_challenge(
+    session: requests.Session,
+    auth: UchebnikSession,
+    spec_id: Any,
+) -> str | None:
+    """Создать preview-чемпионат по спецификации и вернуть его id."""
+    target = create_preview_target(session, auth, spec_id)
+    return target[0] if target else None
 
 
 def start_preview_attempt(
     session: requests.Session,
     auth: UchebnikSession,
     preview_id: str,
+    player: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Запустить preview-попытку без данных лаунчера."""
-    player = {
+    """Запустить preview-попытку с параметрами страницы, если они есть."""
+    payload: dict[str, Any] = {
         "actor": "",
         "registration": "",
         "activityId": f"{UCHEBNIK_BASE}/exam/challenge/{preview_id}",
         "context": "",
     }
-    return start_attempt(session, auth, preview_id, player)
+    for key in ("actor", "registration", "activityId", "context"):
+        value = (player or {}).get(key)
+        if isinstance(value, str) and value:
+            payload[key] = value
+    return start_attempt(session, auth, preview_id, payload)
 
 
 def extract_preview_answers(
     result: dict[str, Any] | None,
     tasks_by_id: dict[str, dict[str, Any]],
+    *,
+    verbose: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Достать correct_answer из результата preview-попытки."""
+    """Достать правильные ответы из результата preview-попытки."""
     if not result:
         return {}
 
@@ -1784,22 +1910,113 @@ def extract_preview_answers(
             if not real_task:
                 continue
 
-            feedback = task.get("answer_feedback") or {}
-            correct = feedback.get("correct_answer")
-            if not isinstance(correct, dict) or not correct:
-                continue
-
-            payload = dict(correct)
-            payload.setdefault("@answer_type", answer_type(real_task))
-            ok, reason = validate_answer_payload(real_task, payload)
-            if not ok:
-                print(
-                    f"⚠ Preview-ответ для задания {task_id} не подходит: "
-                    f"{reason}."
+            for candidate, source, primary in _preview_candidate_payloads(
+                task
+            ):
+                payload = dict(candidate)
+                payload.setdefault(
+                    "@answer_type", answer_type(real_task)
                 )
-                continue
-            answers[task_id] = payload
+                ok, reason = validate_answer_payload(real_task, payload)
+                if ok:
+                    answers[task_id] = payload
+                    break
+                if verbose and primary:
+                    print(
+                        f"⚠ Preview-ответ для задания {task_id} не "
+                        f"подходит: {reason}."
+                    )
+                else:
+                    logger.debug(
+                        "Preview-ответ %s из %s не подошёл: %s",
+                        task_id,
+                        source,
+                        reason,
+                    )
     return answers
+
+
+def summarize_preview_result(result: dict[str, Any] | None) -> str:
+    """Краткая диагностика результата preview без самих ответов."""
+    if not isinstance(result, dict):
+        return "результат недоступен"
+
+    task_total = 0
+    feedback_types: dict[str, int] = {}
+    with_correct = 0
+    with_right = 0
+    for group in result.get("results") or []:
+        for task in group.get("challenge_tasks") or []:
+            task_total += 1
+            feedback = task.get("answer_feedback") or {}
+            feedback_type = str(feedback.get("type") or "нет")
+            feedback_types[feedback_type] = (
+                feedback_types.get(feedback_type, 0) + 1
+            )
+            if _has_answer_value(feedback.get("correct_answer")):
+                with_correct += 1
+            answer = task.get("answer") or {}
+            if _has_answer_value(
+                answer.get("right_answer")
+            ) or _has_answer_value(answer.get("reference_right_answer")):
+                with_right += 1
+    if not task_total:
+        keys = ", ".join(sorted(str(key) for key in result.keys()))
+        return f"0 заданий; ключи ответа: {keys or 'нет'}"
+    feedback_text = ", ".join(
+        f"{key}×{value}"
+        for key, value in sorted(feedback_types.items())
+    )
+    return (
+        f"заданий {task_total}; фидбек: {feedback_text}; "
+        f"correct_answer: {with_correct}; right_answer: {with_right}"
+    )
+
+
+def fetch_preview_answers_with_retry(
+    session: requests.Session,
+    auth: UchebnikSession,
+    preview_id: str,
+    attempt_id: Any,
+    tasks_by_id: dict[str, dict[str, Any]],
+    *,
+    retries: int = 3,
+    retry_delay: float = 0.7,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, str]:
+    """Забрать результат preview с короткими повторами."""
+    last_result: dict[str, Any] | None = None
+    last_summary = "результат недоступен"
+    attempts_count = max(1, int(retries))
+    for attempt_no in range(attempts_count):
+        result = fetch_attempt_result(
+            session, auth, preview_id, attempt_id
+        )
+        if result is None:
+            fallback = fetch_task_answers(
+                session, auth, preview_id, attempt_id
+            )
+            if fallback is not None:
+                result = fallback
+        last_result = result
+        last_summary = summarize_preview_result(result)
+        answers = extract_preview_answers(
+            result, tasks_by_id, verbose=(attempt_no == 0)
+        )
+        logger.info(
+            "Preview-результат %s/%s (попытка %s/%s): "
+            "ответов %s; %s",
+            preview_id,
+            attempt_id,
+            attempt_no + 1,
+            attempts_count,
+            len(answers),
+            last_summary,
+        )
+        if answers:
+            return answers, last_result, last_summary
+        if attempt_no + 1 < attempts_count and retry_delay > 0:
+            time.sleep(retry_delay)
+    return {}, last_result, last_summary
 
 
 def fetch_platform_answers(
@@ -1878,13 +2095,14 @@ def fetch_platform_answers(
         name = candidate.get("name") or candidate.get("title") or ""
         print(f"\n→ Проверяю спецификацию {spec_id}: {name}")
 
-        preview_id = create_preview_challenge(session, auth, spec_id)
-        if not preview_id:
+        target = create_preview_target(session, auth, spec_id)
+        if not target:
             continue
+        preview_id, preview_player = target
 
         try:
             preview_attempt = start_preview_attempt(
-                session, auth, preview_id
+                session, auth, preview_id, preview_player
             )
         except CdzError as exc:
             print(f"⚠ Не удалось запустить preview: {exc}")
@@ -1894,7 +2112,22 @@ def fetch_platform_answers(
         preview_ids = {
             str(task.get("id")) for _group, task in preview_tasks
         }
-        complete_attempt(session, auth, preview_id)
+        preview_attempt_id = (
+            preview_attempt.get("challenge_attempt_id")
+            or preview_attempt.get("id")
+        )
+        logger.info(
+            "Preview запущен: spec_id=%s, preview_id=%s, attempt_id=%s, "
+            "заданий=%s, use_case=%s",
+            spec_id,
+            preview_id,
+            preview_attempt_id,
+            len(preview_ids),
+            preview_attempt.get("use_case"),
+        )
+        if complete_attempt(session, auth, preview_id) is None:
+            print("⚠ Preview-попытку не удалось завершить — пропускаю.")
+            continue
 
         if preview_ids != real_ids:
             missing = len(real_ids - preview_ids)
@@ -1905,16 +2138,20 @@ def fetch_platform_answers(
             )
             continue
 
-        result = fetch_attempt_result(
-            session,
-            auth,
-            preview_id,
-            preview_attempt.get("challenge_attempt_id")
-            or preview_attempt.get("id"),
+        answers, _result, diagnostics = (
+            fetch_preview_answers_with_retry(
+                session,
+                auth,
+                preview_id,
+                preview_attempt_id,
+                tasks_by_id,
+            )
         )
-        answers = extract_preview_answers(result, tasks_by_id)
         if not answers:
-            print("⚠ Preview не отдал правильные ответы — пропускаю.")
+            print(
+                "⚠ Preview не отдал правильные ответы "
+                f"({diagnostics}) — пропускаю."
+            )
             continue
 
         print(
@@ -1961,6 +2198,24 @@ def extract_correct_answers(
             if not payload.get("@answer_type"):
                 continue
             answers[str(task_id)] = payload
+    return answers
+
+
+def extract_attempt_answers(
+    attempt: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Вернуть ответы, уже сохранённые в открытой попытке на сервере."""
+    answers: dict[str, dict[str, Any]] = {}
+    for _group, task in all_tasks(attempt):
+        task_id = task.get("id")
+        user_answer = task.get("user_answer")
+        if not task_id or not isinstance(user_answer, dict) or not user_answer:
+            continue
+        payload = dict(user_answer)
+        payload.setdefault("@answer_type", answer_type(task))
+        if not payload.get("@answer_type"):
+            continue
+        answers[str(task_id)] = payload
     return answers
 
 
@@ -2184,20 +2439,28 @@ def safe_filename(value: str, limit: int = 40) -> str:
     return cleaned.strip("_")[:limit] or "cdz"
 
 
+def attempt_save_path(
+    item: CdzItem,
+    challenge_id: str,
+    attempt: dict[str, Any],
+) -> Path:
+    directory = ROOT / "attempts"
+    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
+    filename = (
+        f"attempt_{item.event_date}_{safe_filename(item.subject)}_"
+        f"{challenge_id}_{attempt_id}.json"
+    )
+    return directory / filename
+
+
 def save_attempt(
     item: CdzItem,
     challenge_id: str,
     attempt: dict[str, Any],
     answers: dict[str, Any] | None = None,
 ) -> Path:
-    directory = ROOT / "attempts"
-    directory.mkdir(exist_ok=True)
-    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
-    filename = (
-        f"attempt_{item.event_date}_{safe_filename(item.subject)}_"
-        f"{challenge_id}_{attempt_id}.json"
-    )
-    path = directory / filename
+    path = attempt_save_path(item, challenge_id, attempt)
+    path.parent.mkdir(exist_ok=True)
     payload = {
         "_meta": {
             "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -2216,6 +2479,151 @@ def save_attempt(
         json.dumps(payload, ensure_ascii=False, indent=2),
     )
     return path
+
+
+def load_saved_attempt_answers(
+    path: Path,
+    attempt_id: Any,
+    challenge_id: str,
+) -> dict[str, Any]:
+    """Достать локально сохранённые ответы, если файл от той же попытки."""
+    if not path.exists():
+        return {}
+    try:
+        meta, saved = load_attempt_file(path)
+    except CdzError:
+        return {}
+    saved_id = saved.get("challenge_attempt_id") or saved.get("id")
+    if str(saved_id) != str(attempt_id):
+        return {}
+    saved_challenge = str(meta.get("challenge_id") or "")
+    if saved_challenge and saved_challenge != str(challenge_id):
+        return {}
+    answers = meta.get("answers") or {}
+    if not isinstance(answers, dict):
+        return {}
+    return {
+        str(key): dict(value)
+        for key, value in answers.items()
+        if isinstance(value, dict)
+    }
+
+
+def save_attempt_with_recovered_answers(
+    item: CdzItem,
+    challenge_id: str,
+    attempt: dict[str, Any],
+    recovered_answers: dict[str, Any] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Сохранить попытку, объединив локальные и серверные ответы."""
+    path = attempt_save_path(item, challenge_id, attempt)
+    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
+    answers = load_saved_attempt_answers(path, attempt_id, challenge_id)
+    answers.update(recovered_answers or {})
+    path = save_attempt(item, challenge_id, attempt, answers=answers)
+    return path, answers
+
+
+def format_answers_count(count: int) -> str:
+    value = abs(int(count))
+    n100 = value % 100
+    n10 = value % 10
+    if 11 <= n100 <= 19:
+        word = "ответов"
+    elif n10 == 1:
+        word = "ответ"
+    elif 2 <= n10 <= 4:
+        word = "ответа"
+    else:
+        word = "ответов"
+    return f"{count} {word}"
+
+
+def confirm_continue_open_attempt(
+    attempt_id: Any,
+    answered_count: int,
+    total_tasks: int,
+    started_at: str = "",
+) -> bool:
+    """Спросить, продолжать ли найденную незавершённую попытку."""
+    when = f" (начата {started_at})" if started_at else ""
+    print(
+        f"\nНайдена незавершённая попытка #{attempt_id}{when}: "
+        f"введено {format_answers_count(answered_count)} "
+        f"из {total_tasks}."
+    )
+    while True:
+        try:
+            raw = input(
+                "Продолжить запущенную попытку "
+                f"(введено {format_answers_count(answered_count)})? "
+                "[Y/n]: "
+            ).strip().lower()
+        except EOFError:
+            print()
+            return False
+        if not raw or raw in ("y", "yes", "д", "да"):
+            return True
+        if raw in ("n", "no", "н", "нет"):
+            return False
+        print("Введи «y» (продолжить) или «n» (выйти).")
+
+
+def print_challenge_attempt_info(info: dict[str, Any]) -> None:
+    open_id = info.get("last_attempt_id")
+    if open_id:
+        open_text = f"незавершённая попытка: {open_id}"
+        started_at = info.get("last_attempt_started_at")
+        if started_at:
+            open_text += f" (начата {started_at})"
+    else:
+        open_text = "незавершённой попытки нет"
+    print(
+        f"Заданий: {info.get('task_total_count', '?')}; "
+        f"попыток уже: {info.get('number_of_attempt', '?')}; "
+        f"{open_text}"
+    )
+
+
+def resume_open_attempt_if_present(
+    session: requests.Session,
+    auth: UchebnikSession,
+    challenge_id: str,
+    player: dict[str, Any],
+    info: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
+    """Подключиться к незавершённой попытке, если сервер её показывает.
+
+    Повторный ``start-attempt`` при наличии открытой попытки не создаёт
+    новую, а возвращает ту же попытку с уже введёнными ответами.
+    """
+    open_id = (info or {}).get("last_attempt_id")
+    if not open_id:
+        return "none", None, {}
+    attempt = start_attempt(session, auth, challenge_id, player)
+    attempt_id = attempt.get("challenge_attempt_id") or attempt.get("id")
+    if str(attempt_id) != str(open_id):
+        print(
+            "⚠ Незавершённая попытка уже закрыта — создана новая "
+            f"попытка #{attempt_id}."
+        )
+        return "new", attempt, {}
+    answers = extract_attempt_answers(attempt)
+    total = len(all_tasks(attempt))
+    started_at = str(
+        attempt.get("challenge_attempt_started_at")
+        or (info or {}).get("last_attempt_started_at")
+        or ""
+    )
+    if not confirm_continue_open_attempt(
+        attempt_id, len(answers), total, started_at
+    ):
+        return "cancelled", attempt, answers
+    print(
+        f"Продолжаю запущенную попытку #{attempt_id}: "
+        f"введено {format_answers_count(len(answers))} из {total}."
+    )
+    return "resumed", attempt, answers
 
 
 def resolve_attempt_path(path: str | Path) -> Path:
@@ -3946,7 +4354,22 @@ def run_auto(
                 raise CdzError("Не удалось подготовить запуск новой попытки.")
             print("\nНачинаю новую попытку...")
             attempt = start_attempt(session, auth, challenge_id, player)
-            save_path = save_attempt(item, challenge_id, attempt)
+            recovered = extract_attempt_answers(attempt)
+            if recovered:
+                print(
+                    "⚠ Сервер вернул уже начатую попытку: "
+                    f"введено {format_answers_count(len(recovered))}."
+                )
+                for task_id, payload in recovered.items():
+                    already_answered.setdefault(task_id, payload)
+            save_path, saved_answers = save_attempt_with_recovered_answers(
+                item,
+                challenge_id,
+                attempt,
+                recovered,
+            )
+            if saved_answers and not recovered:
+                already_answered.update(saved_answers)
             print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
 
     tasks = all_tasks(attempt)
@@ -4498,21 +4921,61 @@ def cmd_solve(args: argparse.Namespace) -> int:
         auth = authenticate_uchebnik(session, cfg)
         info = get_challenge_info(session, auth, challenge_id)
         if info:
-            print(
-                f"Заданий: {info.get('task_total_count', '?')}; "
-                f"попыток уже: {info.get('number_of_attempt', '?')}; "
-                f"последняя попытка: {info.get('last_attempt_id') or '—'}"
-            )
+            print_challenge_attempt_info(info)
             if info.get("task_total_count"):
                 ensure_task_numbers(
                     task_numbers, int(info["task_total_count"])
                 )
 
-        print("Начинаю новую попытку...")
-        attempt = start_attempt(session, auth, challenge_id, player)
-
-        save_path = save_attempt(item, challenge_id, attempt)
-        print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
+        status, resumed_attempt, recovered = (
+            resume_open_attempt_if_present(
+                session, auth, challenge_id, player, info
+            )
+        )
+        if status == "cancelled":
+            print("Попытка оставлена открытой, ничего не отправлено.")
+            return 0
+        if resumed_attempt is not None:
+            attempt = resumed_attempt
+            save_path, saved_answers = save_attempt_with_recovered_answers(
+                item, challenge_id, attempt, recovered
+            )
+            already_answered = (
+                {} if args.reanswer else dict(saved_answers)
+            )
+            print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
+        else:
+            print("Начинаю новую попытку...")
+            attempt = start_attempt(session, auth, challenge_id, player)
+            recovered = extract_attempt_answers(attempt)
+            if recovered:
+                total = len(all_tasks(attempt))
+                attempt_id = (
+                    attempt.get("challenge_attempt_id")
+                    or attempt.get("id")
+                )
+                started_at = str(
+                    attempt.get("challenge_attempt_started_at") or ""
+                )
+                if not confirm_continue_open_attempt(
+                    attempt_id, len(recovered), total, started_at
+                ):
+                    print(
+                        "Попытка оставлена открытой, ничего не отправлено."
+                    )
+                    return 0
+                print(
+                    f"Продолжаю запущенную попытку #{attempt_id}: "
+                    f"введено {format_answers_count(len(recovered))} "
+                    f"из {total}."
+                )
+            save_path, saved_answers = save_attempt_with_recovered_answers(
+                item, challenge_id, attempt, recovered
+            )
+            already_answered = (
+                {} if args.reanswer else dict(saved_answers)
+            )
+            print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
 
     if auth is None:
         auth = authenticate_uchebnik(session, cfg)
@@ -4600,15 +5063,29 @@ def cmd_auto(args: argparse.Namespace) -> int:
         auth = authenticate_uchebnik(session, cfg)
         info = get_challenge_info(session, auth, challenge_id)
         if info:
-            print(
-                f"Заданий: {info.get('task_total_count', '?')}; "
-                f"попыток уже: {info.get('number_of_attempt', '?')}; "
-                f"последняя попытка: {info.get('last_attempt_id') or '—'}"
-            )
+            print_challenge_attempt_info(info)
             if info.get("task_total_count"):
                 ensure_task_numbers(
                     task_numbers, int(info["task_total_count"])
                 )
+
+        status, resumed_attempt, recovered = (
+            resume_open_attempt_if_present(
+                session, auth, challenge_id, player, info
+            )
+        )
+        if status == "cancelled":
+            print("Попытка оставлена открытой, ничего не отправлено.")
+            return 0
+        if resumed_attempt is not None:
+            attempt = resumed_attempt
+            save_path, saved_answers = save_attempt_with_recovered_answers(
+                item, challenge_id, attempt, recovered
+            )
+            already_answered = (
+                {} if args.reanswer else dict(saved_answers)
+            )
+            print(f"Попытка сохранена: {save_path.relative_to(ROOT)}")
 
     if auth is None:
         auth = authenticate_uchebnik(session, cfg)
