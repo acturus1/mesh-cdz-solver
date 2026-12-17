@@ -284,6 +284,65 @@ def get_env(name: str, default: str | None = None) -> str | None:
     return value or None
 
 
+_AUTH_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789"
+    "._~+/=%:-"
+)
+
+
+def validate_auth_token(value: str, name: str) -> str:
+    """Проверить, что токен безопасно передавать в HTTP-заголовке/cookie."""
+    text = str(value or "").strip()
+    if not text:
+        raise CdzError(f"{name} не задан.")
+    for index, char in enumerate(text):
+        if char in _AUTH_TOKEN_CHARS:
+            continue
+        position = index + 1
+        if char.isspace():
+            detail = (
+                "содержит пробел или перенос строки "
+                f"в позиции {position}"
+            )
+        elif ord(char) > 127:
+            detail = (
+                f"содержит недопустимый символ «{char}» "
+                f"(U+{ord(char):04X}) в позиции {position}"
+            )
+        else:
+            detail = (
+                f"содержит недопустимый символ {char!r} "
+                f"в позиции {position}"
+            )
+        if "…" in text:
+            cookie_name = (
+                "aupd_refresh_token"
+                if name == "MESH_REFRESH_TOKEN"
+                else "aupd_token"
+            )
+            hint = (
+                "\nПохоже, значение скопировано не полностью: в DevTools "
+                "длинное значение cookie отображается с многоточием. "
+                f"Скопируй cookie {cookie_name} целиком заново."
+            )
+        elif name == "MESH_REFRESH_TOKEN":
+            hint = (
+                "\nСкопируй полное значение cookie aupd_refresh_token "
+                "из DevTools и замени MESH_REFRESH_TOKEN в .env."
+            )
+        else:
+            hint = (
+                f"\nЗамени {name} в .env на полное значение токена."
+            )
+        raise CdzError(
+            f"{name} {detail}.{hint}\n"
+            f"Ссылка для входа: {MESH_REFRESH_LINK}"
+        )
+    return text
+
+
 def jwt_payload(token: str) -> dict[str, Any]:
     try:
         part = token.split(".")[1]
@@ -410,6 +469,9 @@ def update_env_file(updates: dict[str, str]) -> None:
 
 def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
     """Обновить aupd_token через refresh-token и вернуть новую пару."""
+    refresh_token = validate_auth_token(
+        refresh_token, "MESH_REFRESH_TOKEN"
+    )
     session = requests.Session()
     session.headers.update(
         {
@@ -426,6 +488,12 @@ def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
             data={},
             timeout=30,
         )
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise CdzError(
+            "Не удалось обновить токен: MESH_REFRESH_TOKEN содержит "
+            "недопустимые для HTTP-заголовка символы. Проверь, что "
+            "значение cookie aupd_refresh_token скопировано полностью."
+        ) from exc
     except requests.RequestException as exc:
         raise CdzError(f"Не удалось обновить токен: {exc}") from exc
     if not resp.ok:
@@ -463,13 +531,20 @@ def refresh_mesh_tokens(refresh_token: str) -> tuple[str, str]:
     )
     if not isinstance(access_token, str) or not access_token:
         raise CdzError("Сервер обновления токена не вернул access_token.")
+    access_token = validate_auth_token(access_token, "MESH_TOKEN")
     if not jwt_payload(access_token):
         raise CdzError("Сервер обновления токена вернул некорректный токен.")
+    if not isinstance(new_refresh, str) or not new_refresh:
+        new_refresh = refresh_token
+    else:
+        new_refresh = validate_auth_token(
+            new_refresh, "MESH_REFRESH_TOKEN"
+        )
     logger.info(
         "Токен MESH_TOKEN обновлён через refresh-token, действует до %s",
         token_expiry_text(access_token),
     )
-    return access_token, str(new_refresh)
+    return access_token, new_refresh
 
 
 def fetch_profile_id_from_token(token: str) -> str:
@@ -532,6 +607,7 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
             f"Открой ссылку, войди в МЭШ и скопируй cookie aupd_token:\n"
             f"{MESH_REFRESH_LINK}"
         )
+    token = validate_auth_token(token, "MESH_TOKEN")
 
     refresh_token = get_env("MESH_REFRESH_TOKEN")
     seconds_left = token_seconds_left(token)
