@@ -39,11 +39,19 @@ def make_token(seconds_left: int, *, person: str = "person-1") -> str:
     )
 
 
-def make_response(status: int, text: str = "") -> mock.Mock:
+def make_response(
+    status: int,
+    text: str = "",
+    *,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+) -> mock.Mock:
     response = mock.Mock()
     response.status_code = status
     response.ok = 200 <= status < 300
     response.text = text
+    response.headers = headers or {}
+    response.cookies = cookies or {}
     return response
 
 
@@ -60,8 +68,10 @@ class ValidateAuthTokenTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("MESH_TOKEN", message)
         self.assertIn("U+2026", message)
-        self.assertIn("скопировано не полностью", message)
-        self.assertIn("aupd_token", message)
+        self.assertIn("скопирован не полностью", message)
+        self.assertIn(cdz.MESH_REFRESH_LINK, message)
+        self.assertNotIn("DevTools", message)
+        self.assertNotIn("cookie", message.lower())
 
     def test_forbidden_separators_are_rejected(self) -> None:
         for bad in ("abc def", "abc;def", "abc|def", "abc#def", 'abc"def'):
@@ -89,8 +99,27 @@ class ExtractRefreshedTokenTest(unittest.TestCase):
                 raw = json.dumps({key: token})
                 self.assertEqual(cdz.extract_refreshed_token(raw), token)
 
+    def test_extracts_token_embedded_in_json_html_and_text(self) -> None:
+        token = make_token(3600)
+        samples = (
+            json.dumps({"result": {"data": {"token": token}}}),
+            f'<html><script>window.__TOKEN__ = "{token}";</script></html>',
+            f"prefix {token} suffix",
+            f'{{"token": "{token}"}}',
+        )
+        for raw in samples:
+            with self.subTest(raw=raw[:40]):
+                self.assertEqual(cdz.extract_refreshed_token(raw), token)
+
     def test_rejects_non_jwt_bodies(self) -> None:
-        for raw in ("", "<html>login</html>", "not-a-jwt", "{}", "a.b.c"):
+        for raw in (
+            "",
+            "<html>login</html>",
+            "not-a-jwt",
+            "{}",
+            "[]",
+            "a.b.c",
+        ):
             with self.subTest(raw=raw):
                 self.assertEqual(cdz.extract_refreshed_token(raw), "")
 
@@ -121,6 +150,7 @@ class RefreshMeshTokenTest(unittest.TestCase):
         self.assertFalse(kwargs["allow_redirects"])
         headers = kwargs["headers"]
         self.assertEqual(headers["Authorization"], f"Bearer {old_token}")
+        self.assertEqual(headers["Auth-Token"], old_token)
         self.assertEqual(headers["X-Mes-Subsystem"], "familyweb")
         self.assertEqual(headers["X-Mes-RoleId"], "1")
         self.assertEqual(headers["Profile-Id"], "profile-1")
@@ -189,6 +219,71 @@ class RefreshMeshTokenTest(unittest.TestCase):
 
         self.assertIn("некорректный", str(ctx.exception))
 
+    def test_extracts_token_from_html_body(self) -> None:
+        new_token = make_token(3600)
+        response = make_response(
+            200,
+            f"<html><body><pre>{new_token}</pre></body></html>",
+        )
+        session = mock.MagicMock()
+        session.get.return_value = response
+        with mock.patch.object(
+            cdz.requests, "Session", return_value=session
+        ):
+            refreshed = cdz.refresh_mesh_token(make_token(60))
+        self.assertEqual(refreshed, new_token)
+
+    def test_extracts_token_from_redirect_location(self) -> None:
+        new_token = make_token(3600)
+        response = make_response(
+            302,
+            "",
+            headers={
+                "Location": f"https://school.mos.ru/?token={new_token}"
+            },
+        )
+        session = mock.MagicMock()
+        session.get.return_value = response
+        with mock.patch.object(
+            cdz.requests, "Session", return_value=session
+        ):
+            refreshed = cdz.refresh_mesh_token(make_token(60))
+        self.assertEqual(refreshed, new_token)
+
+    def test_extracts_token_from_set_cookie(self) -> None:
+        new_token = make_token(3600)
+        response = make_response(
+            302,
+            "",
+            headers={
+                "Set-Cookie": (
+                    f"aupd_token={new_token}; Path=/; Domain=.mos.ru; "
+                    "HttpOnly"
+                )
+            },
+        )
+        session = mock.MagicMock()
+        session.get.return_value = response
+        with mock.patch.object(
+            cdz.requests, "Session", return_value=session
+        ):
+            refreshed = cdz.refresh_mesh_token(make_token(60))
+        self.assertEqual(refreshed, new_token)
+
+    def test_continues_after_network_error(self) -> None:
+        new_token = make_token(3600)
+        session = mock.MagicMock()
+        session.get.side_effect = [
+            cdz.requests.ConnectionError("boom"),
+            make_response(200, new_token),
+        ]
+        with mock.patch.object(
+            cdz.requests, "Session", return_value=session
+        ):
+            refreshed = cdz.refresh_mesh_token(make_token(60))
+        self.assertEqual(refreshed, new_token)
+        self.assertEqual(session.get.call_count, 2)
+
     def test_network_error_is_wrapped_as_cdz_error(self) -> None:
         session = mock.MagicMock()
         session.get.side_effect = cdz.requests.ConnectionError("boom")
@@ -198,7 +293,10 @@ class RefreshMeshTokenTest(unittest.TestCase):
             with self.assertRaises(cdz.CdzError) as ctx:
                 cdz.refresh_mesh_token(make_token(60))
 
-        self.assertIn("Не удалось обновить токен", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("Не удалось обновить токен", message)
+        self.assertIn("boom", message)
+        self.assertIn(cdz.MESH_REFRESH_LINK, message)
 
     def test_malformed_current_token_does_not_call_network(self) -> None:
         with mock.patch.object(cdz.requests, "Session") as session_cls:

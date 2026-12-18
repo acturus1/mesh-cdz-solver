@@ -142,6 +142,48 @@ class ExtractPreviewAnswersTest(unittest.TestCase):
         self.assertEqual(answers, {})
         self.assertIn("Preview-ответ для задания 802670213", output.getvalue())
 
+    def test_extracts_alternate_result_shapes(self) -> None:
+        tasks = {"802670213": make_real_task()}
+        shapes = (
+            {
+                "challenge_tasks": [
+                    {
+                        "challenge_task_id": "802670213",
+                        "right_answer": {"id": "opt-2"},
+                    }
+                ]
+            },
+            [
+                {
+                    "task_id": 802670213,
+                    "answer_feedback": {
+                        "type": "SHOW_CORRECT_ANSWER",
+                        "correct_answer": {"id": "opt-2"},
+                    },
+                }
+            ],
+            {
+                "results": [
+                    {
+                        "challenge_task_id": "802670213",
+                        "answer": {"right_answer": {"id": "opt-2"}},
+                    }
+                ]
+            },
+        )
+        for result in shapes:
+            with self.subTest(result=result):
+                answers = cdz.extract_preview_answers(result, tasks)
+                self.assertEqual(
+                    answers,
+                    {
+                        "802670213": {
+                            "@answer_type": "answer/single",
+                            "id": "opt-2",
+                        }
+                    },
+                )
+
 
 class SummarizePreviewResultTest(unittest.TestCase):
     def test_summary_has_feedback_types_without_answers(self) -> None:
@@ -299,6 +341,9 @@ class FetchPreviewAnswersRetryTest(unittest.TestCase):
             mock.patch.object(
                 cdz, "fetch_attempt_result", return_value=result
             ),
+            mock.patch.object(
+                cdz, "fetch_task_answers", return_value=None
+            ) as fallback,
             mock.patch.object(cdz.time, "sleep"),
         ):
             answers, _result, summary = (
@@ -311,6 +356,162 @@ class FetchPreviewAnswersRetryTest(unittest.TestCase):
         self.assertEqual(answers, {})
         self.assertIn("JUST_CORRECTNESS×1", summary)
         self.assertIn("correct_answer: 0", summary)
+        self.assertEqual(fallback.call_count, 3)
+
+    def test_falls_back_to_task_answers_when_preview_hides_answers(
+        self,
+    ) -> None:
+        hidden = make_result()
+        fallback_result = {
+            "challenge_tasks": [
+                {
+                    "challenge_task_id": 802670213,
+                    "right_answer": {"id": "opt-1"},
+                }
+            ]
+        }
+        tasks = {"802670213": make_real_task()}
+        with (
+            mock.patch.object(
+                cdz, "fetch_attempt_result", return_value=hidden
+            ) as primary,
+            mock.patch.object(
+                cdz,
+                "fetch_task_answers",
+                return_value=fallback_result,
+            ) as fallback,
+            mock.patch.object(cdz.time, "sleep"),
+        ):
+            answers, result, summary = (
+                cdz.fetch_preview_answers_with_retry(
+                    object(), make_auth(), "157396635", 428299999,
+                    tasks, retries=3, retry_delay=0.1,
+                )
+            )
+
+        self.assertEqual(answers["802670213"]["id"], "opt-1")
+        self.assertEqual(result, fallback_result)
+        self.assertIn("right_answer: 1", summary)
+        primary.assert_called_once()
+        fallback.assert_called_once()
+
+
+class FetchPlatformAnswersTest(unittest.TestCase):
+    def test_reports_hidden_answers_instead_of_spec_not_found(self) -> None:
+        task = make_real_task()
+        tasks = [({"id": 1}, task)]
+        preview_attempt = {
+            "challenge_attempt_id": 777,
+            "challenge_test_groups": [
+                {
+                    "challenge_tasks": [
+                        {
+                            "id": task["id"],
+                            "task_order": 1,
+                            "answer": task["answer"],
+                            "question_elements": [],
+                        }
+                    ]
+                }
+            ],
+        }
+        diagnostics = (
+            "заданий 1; фидбек: JUST_CORRECTNESS×1; "
+            "correct_answer: 0; right_answer: 0"
+        )
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "find_test_specifications",
+                return_value=[{"id": "494976", "name": "Тест"}],
+            ),
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("157397635", {}),
+            ),
+            mock.patch.object(
+                cdz,
+                "start_preview_attempt",
+                return_value=preview_attempt,
+            ),
+            mock.patch.object(cdz, "complete_attempt", return_value={}),
+            mock.patch.object(
+                cdz,
+                "fetch_preview_answers_with_retry",
+                return_value=({}, None, diagnostics),
+            ),
+            redirect_stdout(output),
+        ):
+            answers = cdz.fetch_platform_answers(
+                object(),
+                make_auth(),
+                "157397259",
+                tasks,
+                title="Тест",
+                subject_ids=[1],
+            )
+
+        text = output.getvalue()
+        self.assertEqual(answers, {})
+        self.assertIn("совпала по набору заданий", text)
+        self.assertIn("JUST_CORRECTNESS×1", text)
+        self.assertNotIn(
+            "Подходящая спецификация с теми же заданиями не найдена", text
+        )
+
+    def test_reports_not_found_when_task_sets_differ(self) -> None:
+        task = make_real_task()
+        tasks = [({"id": 1}, task)]
+        preview_attempt = {
+            "challenge_attempt_id": 777,
+            "challenge_test_groups": [
+                {
+                    "challenge_tasks": [
+                        {
+                            "id": 999,
+                            "task_order": 1,
+                            "question_elements": [],
+                        }
+                    ]
+                }
+            ],
+        }
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "find_test_specifications",
+                return_value=[{"id": "494976", "name": "Тест"}],
+            ),
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("157397635", {}),
+            ),
+            mock.patch.object(
+                cdz,
+                "start_preview_attempt",
+                return_value=preview_attempt,
+            ),
+            mock.patch.object(cdz, "complete_attempt", return_value={}),
+            redirect_stdout(output),
+        ):
+            answers = cdz.fetch_platform_answers(
+                object(),
+                make_auth(),
+                "157397259",
+                tasks,
+                title="Тест",
+                subject_ids=[1],
+            )
+
+        text = output.getvalue()
+        self.assertEqual(answers, {})
+        self.assertIn(
+            "Подходящая спецификация с теми же заданиями не найдена", text
+        )
 
 
 if __name__ == "__main__":

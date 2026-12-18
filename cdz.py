@@ -25,7 +25,7 @@
   python cdz.py auto --date 2026-11-19 --index 1 --duration 15 --duration-jitter 3
 
 Данные для авторизации берутся из .env:
-  MESH_TOKEN          — токен school.mos.ru (cookie aupd_token)
+  MESH_TOKEN          — токен МЭШ (получается по ссылке из README)
   PROFILE_ID          — id профиля ученика (необязательно, берётся из токена)
   PERSON_ID           — guid ученика (необязательно, берётся из токена)
 """
@@ -319,17 +319,17 @@ def validate_auth_token(value: str, name: str) -> str:
             )
         if "…" in text:
             hint = (
-                "\nПохоже, значение скопировано не полностью: в DevTools "
-                "длинное значение cookie отображается с многоточием. "
-                "Скопируй cookie aupd_token целиком заново."
+                "\nПохоже, токен скопирован не полностью: в браузере "
+                "длинное значение может обрезаться многоточием. "
+                "Скопируй токен целиком."
             )
         else:
             hint = (
-                f"\nЗамени {name} в .env на полное значение токена."
+                f"\nЗамени {name} в .env на полный токен."
             )
         raise CdzError(
             f"{name} {detail}.{hint}\n"
-            f"Ссылка для входа: {MESH_REFRESH_LINK}"
+            f"Ссылка для получения токена: {MESH_REFRESH_LINK}"
         )
     return text
 
@@ -469,28 +469,76 @@ def _looks_like_jwt(value: str) -> bool:
     ):
         return False
     parts = text.split(".")
-    return len(parts) == 3 and all(parts) and bool(jwt_payload(text))
+    if len(parts) != 3 or not all(parts):
+        return False
+    if not all(
+        re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", part) for part in parts
+    ):
+        return False
+    return bool(jwt_payload(text))
+
+
+_REFRESH_TOKEN_KEYS = frozenset(
+    {
+        "token",
+        "aupd_token",
+        "accesstoken",
+        "access_token",
+        "auth_token",
+        "authtoken",
+        "jwt",
+    }
+)
+_EMBEDDED_JWT_RE = re.compile(
+    r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{1,}={0,2}"
+)
+_COOKIE_TOKEN_RE = re.compile(
+    r"(?:^|[;,]\s*)(?:aupd_token|access_token|auth_token)="
+    r'(?:"([^"]+)"|([^;,\s]+))',
+    re.IGNORECASE,
+)
+
+
+def _extract_token_from_json_node(node: Any, depth: int = 0) -> str:
+    if depth > 6:
+        return ""
+    if isinstance(node, str):
+        candidate = node.strip()
+        return candidate if _looks_like_jwt(candidate) else ""
+    if isinstance(node, list):
+        for item in node:
+            token = _extract_token_from_json_node(item, depth + 1)
+            if token:
+                return token
+        return ""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if (
+                isinstance(key, str)
+                and key.strip().lower() in _REFRESH_TOKEN_KEYS
+                and isinstance(value, str)
+                and _looks_like_jwt(value.strip())
+            ):
+                return value.strip()
+        for value in node.values():
+            token = _extract_token_from_json_node(value, depth + 1)
+            if token:
+                return token
+    return ""
 
 
 def extract_refreshed_token(raw: str) -> str:
-    """Достать новый JWT из ответа /v2/token/refresh (текст или JSON)."""
-    text = (raw or "").strip().lstrip("\ufeff")
-    if not text or len(text) > 16384:
+    """Достать новый JWT из ответа /v2/token/refresh (JSON, текст, HTML)."""
+    text = str(raw or "").strip().lstrip("\ufeff")
+    if not text or len(text) > 65536:
         return ""
-    if text.startswith("{"):
+    if text.startswith(("{", "[")):
         try:
             data = json.loads(text)
         except ValueError:
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        for key in ("token", "aupd_token", "accessToken", "access_token"):
-            candidate = data.get(key)
-            if isinstance(candidate, str):
-                candidate = candidate.strip()
-                if _looks_like_jwt(candidate):
-                    return candidate
-        return ""
+            data = None
+        if data is not None:
+            return _extract_token_from_json_node(data)
     if text.startswith('"') and text.endswith('"'):
         try:
             unquoted = json.loads(text)
@@ -498,7 +546,126 @@ def extract_refreshed_token(raw: str) -> str:
             unquoted = text.strip('"').strip()
         if isinstance(unquoted, str):
             text = unquoted.strip()
-    return text if _looks_like_jwt(text) else ""
+    if _looks_like_jwt(text):
+        return text
+    for match in _EMBEDDED_JWT_RE.finditer(text):
+        candidate = match.group(0)
+        if _looks_like_jwt(candidate):
+            return candidate
+    return ""
+
+
+def _extract_token_from_url(url: str) -> str:
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    token = extract_refreshed_token(text)
+    if token:
+        return token
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return ""
+    for source in (parsed.query, parsed.fragment):
+        if not source:
+            continue
+        if "=" in source:
+            values = urllib.parse.parse_qs(source, keep_blank_values=False)
+            candidates = [
+                value
+                for key in (
+                    "token",
+                    "aupd_token",
+                    "access_token",
+                    "accessToken",
+                    "auth_token",
+                )
+                for value in (values.get(key) or [])
+            ]
+        else:
+            candidates = [source]
+        for candidate in candidates:
+            token = extract_refreshed_token(
+                urllib.parse.unquote(candidate)
+            )
+            if token:
+                return token
+    return ""
+
+
+def _extract_token_from_cookie_headers(values: Iterable[str]) -> str:
+    for header in values:
+        for match in _COOKIE_TOKEN_RE.finditer(str(header or "")):
+            raw_value = (match.group(1) or match.group(2) or "").strip('"')
+            token = extract_refreshed_token(
+                urllib.parse.unquote(raw_value)
+            )
+            if token:
+                return token
+    return ""
+
+
+def _response_header_values(resp: Any, name: str) -> list[str]:
+    values: list[str] = []
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        try:
+            items = headers.items()
+        except Exception:
+            items = ()
+        try:
+            for key, value in items:
+                if str(key).lower() != name.lower():
+                    continue
+                if isinstance(value, str):
+                    values.append(value)
+                elif isinstance(value, (list, tuple)):
+                    values.extend(
+                        str(item) for item in value if isinstance(item, str)
+                    )
+        except Exception:
+            pass
+    raw_headers = getattr(getattr(resp, "raw", None), "headers", None)
+    getlist = getattr(raw_headers, "getlist", None)
+    if callable(getlist):
+        try:
+            extra = getlist(name)
+        except Exception:
+            extra = ()
+        if isinstance(extra, (list, tuple)):
+            for item in extra:
+                if isinstance(item, str) and item not in values:
+                    values.append(item)
+    return values
+
+
+def _extract_token_from_response(resp: Any, raw_text: str) -> str:
+    token = extract_refreshed_token(raw_text)
+    if token:
+        return token
+    for location in _response_header_values(resp, "Location"):
+        token = _extract_token_from_url(location)
+        if token:
+            return token
+    token = _extract_token_from_cookie_headers(
+        _response_header_values(resp, "Set-Cookie")
+    )
+    if token:
+        return token
+    cookies = getattr(resp, "cookies", None)
+    if cookies is not None:
+        for name in ("aupd_token", "access_token", "auth_token"):
+            try:
+                value = cookies.get(name)
+            except Exception:
+                continue
+            if isinstance(value, str):
+                token = extract_refreshed_token(
+                    urllib.parse.unquote(value)
+                )
+                if token:
+                    return token
+    return ""
 
 
 def refresh_mesh_token(
@@ -509,7 +676,7 @@ def refresh_mesh_token(
     subsystems: tuple[str, ...] = MESH_REFRESH_SUBSYSTEMS,
     timeout: int = 30,
 ) -> str:
-    """Продлить aupd_token через GET /v2/token/refresh с Bearer-токеном."""
+    """Продлить токен МЭШ через GET /v2/token/refresh с Bearer-токеном."""
     token = validate_auth_token(token, "MESH_TOKEN")
     role_id = str(role_id or "1").strip()
     if not re.fullmatch(r"[0-9]{1,12}", role_id):
@@ -518,6 +685,7 @@ def refresh_mesh_token(
         "User-Agent": USER_AGENT,
         "Accept": "application/json, text/plain, */*",
         "Authorization": f"Bearer {token}",
+        "Auth-Token": token,
         "X-Mes-Subsystem": "familyweb",
         "X-Mes-RoleId": role_id,
         "Profile-Type": "student",
@@ -527,6 +695,7 @@ def refresh_mesh_token(
 
     session = requests.Session()
     last_status: int | None = None
+    last_error: Exception | None = None
     got_invalid_body = False
     tried: list[str] = []
     for subsystem in subsystems or ("2",):
@@ -543,9 +712,15 @@ def refresh_mesh_token(
                 allow_redirects=False,
             )
         except requests.RequestException as exc:
-            raise CdzError(f"Не удалось обновить токен: {exc}") from exc
-        status = getattr(resp, "status_code", 0)
-        if not (getattr(resp, "ok", False) and 200 <= status < 300):
+            last_error = exc
+            logger.debug(
+                "Обновление MESH_TOKEN: ошибка сети (subsystem=%s): %s",
+                subsystem,
+                exc,
+            )
+            continue
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if not 200 <= status < 400:
             last_status = status
             logger.debug(
                 "Обновление MESH_TOKEN: HTTP %s (subsystem=%s)",
@@ -553,16 +728,27 @@ def refresh_mesh_token(
                 subsystem,
             )
             continue
-        raw_text = resp.text if isinstance(resp.text, str) else ""
-        new_token = extract_refreshed_token(raw_text)
+        raw_text = resp.text if isinstance(
+            getattr(resp, "text", None), str
+        ) else ""
+        new_token = _extract_token_from_response(resp, raw_text)
         if not new_token:
-            got_invalid_body = True
+            if status >= 300:
+                last_status = status
+            else:
+                got_invalid_body = True
             logger.debug(
-                "Обновление MESH_TOKEN: некорректный ответ (subsystem=%s)",
+                "Обновление MESH_TOKEN: в ответе нет токена "
+                "(HTTP %s, subsystem=%s)",
+                status,
                 subsystem,
             )
             continue
-        new_token = validate_auth_token(new_token, "MESH_TOKEN")
+        try:
+            new_token = validate_auth_token(new_token, "MESH_TOKEN")
+        except CdzError:
+            got_invalid_body = True
+            continue
         if not jwt_payload(new_token):
             got_invalid_body = True
             continue
@@ -577,17 +763,27 @@ def refresh_mesh_token(
         logger.warning(
             "Обновление MESH_TOKEN не удалось: HTTP %s", last_status
         )
+        detail = f"HTTP {last_status}"
+        if last_error is not None:
+            detail += f"; сетевая ошибка: {last_error}"
         raise CdzError(
             "Не удалось автоматически обновить MESH_TOKEN "
-            f"(HTTP {last_status}). Открой ссылку для обновления "
-            f"токена и скопируй новый aupd_token:\n"
-            f"{MESH_REFRESH_LINK}"
+            f"({detail}). Открой ссылку, войди в МЭШ и скопируй "
+            f"новый токен:\n{MESH_REFRESH_LINK}"
         )
+    if last_error is not None:
+        logger.warning(
+            "Обновление MESH_TOKEN не удалось: %s", last_error
+        )
+        raise CdzError(
+            f"Не удалось обновить токен: {last_error}. Открой ссылку, "
+            f"войди в МЭШ и скопируй новый токен:\n{MESH_REFRESH_LINK}"
+        ) from last_error
     if got_invalid_body:
         raise CdzError(
             "Сервер обновления токена вернул некорректный ответ. "
-            f"Открой ссылку для обновления токена и скопируй новый "
-            f"aupd_token:\n{MESH_REFRESH_LINK}"
+            "Открой ссылку, войди в МЭШ и скопируй новый токен:\n"
+            f"{MESH_REFRESH_LINK}"
         )
     raise CdzError(
         "Не удалось обновить токен: не заданы подсистемы запроса."
@@ -651,7 +847,7 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
     if not token:
         raise CdzError(
             "В .env не найден MESH_TOKEN.\n"
-            f"Открой ссылку, войди в МЭШ и скопируй cookie aupd_token:\n"
+            "Открой ссылку, войди в МЭШ и скопируй токен:\n"
             f"{MESH_REFRESH_LINK}"
         )
     token = validate_auth_token(token, "MESH_TOKEN")
@@ -684,14 +880,14 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
                 if seconds_left <= 30:
                     raise CdzError(
                         f"{exc}\n"
-                        f"Ссылка для обновления: {MESH_REFRESH_LINK}"
+                        f"Ссылка для получения токена: {MESH_REFRESH_LINK}"
                     ) from exc
                 logger.warning("%s", exc)
                 print(f"⚠ {exc}")
         elif seconds_left <= 30:
             raise CdzError(
                 "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
-                "скопируй новый aupd_token:\n"
+                "скопируй новый токен:\n"
                 f"{MESH_REFRESH_LINK}"
             )
         else:
@@ -705,7 +901,7 @@ def _load_config(*, allow_refresh: bool = True) -> Config:
     if exp and int(exp) <= int(time.time()) + 30:
         raise CdzError(
             "Токен MESH_TOKEN истёк. Открой ссылку, войди в МЭШ и "
-            "скопируй новый aupd_token:\n"
+            "скопируй новый токен:\n"
             f"{MESH_REFRESH_LINK}"
         )
 
@@ -1778,12 +1974,96 @@ def _has_answer_value(value: Any) -> bool:
     return bool(value)
 
 
+def _task_result_id(task: dict[str, Any]) -> str:
+    for key in ("id", "challenge_task_id", "task_id"):
+        value = task.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _looks_like_result_task(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if "challenge_tasks" in value or "tasks" in value:
+        return False
+    keys = set(value)
+    if keys & {
+        "answer_feedback",
+        "correct_answer",
+        "right_answer",
+        "reference_right_answer",
+        "user_answer",
+    }:
+        return True
+    return bool(
+        keys & {"id", "challenge_task_id", "task_id"}
+        and keys & {"answer", "question_elements"}
+    )
+
+
+def _iter_result_tasks(result: Any) -> list[dict[str, Any]]:
+    """Достать задания из результата попытки в разных формах ответа API."""
+    tasks: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_containers: set[int] = set()
+
+    def add_task(task: dict[str, Any]) -> bool:
+        if not _looks_like_result_task(task):
+            return False
+        task_id = _task_result_id(task)
+        if task_id:
+            if task_id in seen_ids:
+                return True
+            seen_ids.add(task_id)
+        tasks.append(task)
+        return True
+
+    def walk(node: Any, depth: int = 0) -> None:
+        if depth > 5 or not isinstance(node, (dict, list)):
+            return
+        node_id = id(node)
+        if node_id in seen_containers:
+            return
+        seen_containers.add(node_id)
+        if isinstance(node, list):
+            for item in node:
+                if isinstance(item, dict):
+                    if not add_task(item):
+                        walk(item, depth + 1)
+                elif isinstance(item, list):
+                    walk(item, depth + 1)
+            return
+        if add_task(node):
+            return
+        for key, value in node.items():
+            if key in ("answer", "answer_feedback", "user_answer"):
+                continue
+            if isinstance(value, (dict, list)):
+                if (
+                    isinstance(value, dict)
+                    and str(key).isdigit()
+                    and _looks_like_result_task(value)
+                    and not _task_result_id(value)
+                ):
+                    patched = dict(value)
+                    patched["id"] = key
+                    add_task(patched)
+                else:
+                    walk(value, depth + 1)
+
+    walk(result)
+    return tasks
+
+
 def _preview_candidate_payloads(
     task: dict[str, Any],
 ) -> list[tuple[dict[str, Any], str, bool]]:
     """Кандидаты правильного ответа из preview-результата."""
     candidates: list[tuple[dict[str, Any], str, bool]] = []
-    feedback = task.get("answer_feedback") or {}
+    feedback = task.get("answer_feedback")
+    if not isinstance(feedback, dict):
+        feedback = {}
     correct = feedback.get("correct_answer")
     if isinstance(correct, dict) and _has_answer_value(correct):
         candidates.append((correct, "answer_feedback.correct_answer", True))
@@ -1792,11 +2072,17 @@ def _preview_candidate_payloads(
     if isinstance(task_correct, dict) and _has_answer_value(task_correct):
         candidates.append((task_correct, "correct_answer", False))
 
-    answer = task.get("answer") or {}
+    answer = task.get("answer")
+    if not isinstance(answer, dict):
+        answer = {}
     for key in ("right_answer", "reference_right_answer"):
         value = answer.get(key)
         if isinstance(value, dict) and _has_answer_value(value):
             candidates.append((value, f"answer.{key}", False))
+    for key in ("right_answer", "reference_right_answer"):
+        value = task.get(key)
+        if isinstance(value, dict) and _has_answer_value(value):
+            candidates.append((value, f"task.{key}", False))
     return candidates
 
 
@@ -1903,66 +2189,73 @@ def extract_preview_answers(
         return {}
 
     answers: dict[str, dict[str, Any]] = {}
-    for group in result.get("results") or []:
-        for task in group.get("challenge_tasks") or []:
-            task_id = str(task.get("id") or "")
-            real_task = tasks_by_id.get(task_id)
-            if not real_task:
-                continue
+    for task in _iter_result_tasks(result):
+        task_id = _task_result_id(task)
+        if not task_id:
+            continue
+        real_task = tasks_by_id.get(task_id)
+        if not real_task:
+            continue
 
-            for candidate, source, primary in _preview_candidate_payloads(
-                task
-            ):
-                payload = dict(candidate)
-                payload.setdefault(
-                    "@answer_type", answer_type(real_task)
+        for candidate, source, primary in _preview_candidate_payloads(task):
+            payload = dict(candidate)
+            payload.setdefault(
+                "@answer_type", answer_type(real_task)
+            )
+            ok, reason = validate_answer_payload(real_task, payload)
+            if ok:
+                answers[task_id] = payload
+                break
+            if verbose and primary:
+                print(
+                    f"⚠ Preview-ответ для задания {task_id} не "
+                    f"подходит: {reason}."
                 )
-                ok, reason = validate_answer_payload(real_task, payload)
-                if ok:
-                    answers[task_id] = payload
-                    break
-                if verbose and primary:
-                    print(
-                        f"⚠ Preview-ответ для задания {task_id} не "
-                        f"подходит: {reason}."
-                    )
-                else:
-                    logger.debug(
-                        "Preview-ответ %s из %s не подошёл: %s",
-                        task_id,
-                        source,
-                        reason,
-                    )
+            else:
+                logger.debug(
+                    "Preview-ответ %s из %s не подошёл: %s",
+                    task_id,
+                    source,
+                    reason,
+                )
     return answers
 
 
 def summarize_preview_result(result: dict[str, Any] | None) -> str:
     """Краткая диагностика результата preview без самих ответов."""
-    if not isinstance(result, dict):
+    if not isinstance(result, (dict, list)):
         return "результат недоступен"
 
-    task_total = 0
+    tasks = _iter_result_tasks(result)
+    task_total = len(tasks)
     feedback_types: dict[str, int] = {}
     with_correct = 0
     with_right = 0
-    for group in result.get("results") or []:
-        for task in group.get("challenge_tasks") or []:
-            task_total += 1
-            feedback = task.get("answer_feedback") or {}
-            feedback_type = str(feedback.get("type") or "нет")
-            feedback_types[feedback_type] = (
-                feedback_types.get(feedback_type, 0) + 1
-            )
-            if _has_answer_value(feedback.get("correct_answer")):
-                with_correct += 1
-            answer = task.get("answer") or {}
-            if _has_answer_value(
-                answer.get("right_answer")
-            ) or _has_answer_value(answer.get("reference_right_answer")):
-                with_right += 1
+    for task in tasks:
+        feedback = task.get("answer_feedback")
+        if not isinstance(feedback, dict):
+            feedback = {}
+        feedback_type = str(feedback.get("type") or "нет")
+        feedback_types[feedback_type] = (
+            feedback_types.get(feedback_type, 0) + 1
+        )
+        if _has_answer_value(feedback.get("correct_answer")):
+            with_correct += 1
+        answer = task.get("answer")
+        if not isinstance(answer, dict):
+            answer = {}
+        if (
+            _has_answer_value(answer.get("right_answer"))
+            or _has_answer_value(answer.get("reference_right_answer"))
+            or _has_answer_value(task.get("right_answer"))
+            or _has_answer_value(task.get("reference_right_answer"))
+        ):
+            with_right += 1
     if not task_total:
-        keys = ", ".join(sorted(str(key) for key in result.keys()))
-        return f"0 заданий; ключи ответа: {keys or 'нет'}"
+        if isinstance(result, dict):
+            keys = ", ".join(sorted(str(key) for key in result.keys()))
+            return f"0 заданий; ключи ответа: {keys or 'нет'}"
+        return f"0 заданий; элементов списка: {len(result)}"
     feedback_text = ", ".join(
         f"{key}×{value}"
         for key, value in sorted(feedback_types.items())
@@ -1991,17 +2284,29 @@ def fetch_preview_answers_with_retry(
         result = fetch_attempt_result(
             session, auth, preview_id, attempt_id
         )
-        if result is None:
+        used_result: dict[str, Any] | None = result
+        answers: dict[str, dict[str, Any]] = {}
+        if result is not None:
+            answers = extract_preview_answers(
+                result, tasks_by_id, verbose=(attempt_no == 0)
+            )
+        if not answers:
             fallback = fetch_task_answers(
                 session, auth, preview_id, attempt_id
             )
             if fallback is not None:
-                result = fallback
-        last_result = result
-        last_summary = summarize_preview_result(result)
-        answers = extract_preview_answers(
-            result, tasks_by_id, verbose=(attempt_no == 0)
-        )
+                fallback_answers = extract_preview_answers(
+                    fallback,
+                    tasks_by_id,
+                    verbose=(attempt_no == 0 and result is None),
+                )
+                if fallback_answers:
+                    answers = fallback_answers
+                    used_result = fallback
+                elif used_result is None:
+                    used_result = fallback
+        last_result = used_result
+        last_summary = summarize_preview_result(last_result)
         logger.info(
             "Preview-результат %s/%s (попытка %s/%s): "
             "ответов %s; %s",
@@ -2033,7 +2338,8 @@ def fetch_platform_answers(
     """Найти ответы через preview-режим спецификации из библиотеки.
 
     Возвращает пустой словарь, если спецификация не найдена, не совпала
-    по набору заданий или preview не отдал правильные ответы.
+    по набору заданий или сервер скрыл правильные ответы (диагностика
+    печатается в stdout).
     """
     tasks_by_id = {
         str(task.get("id")): task for _group, task in tasks
@@ -2088,6 +2394,8 @@ def fetch_platform_answers(
 
     print(f"Найдено спецификаций: {len(candidates)}.")
     real_ids = set(tasks_by_id)
+    matched_spec_id = ""
+    matched_diagnostics = ""
     for candidate in candidates[:max_specs]:
         spec_id = str(candidate.get("id") or "")
         if not spec_id:
@@ -2138,6 +2446,8 @@ def fetch_platform_answers(
             )
             continue
 
+        if not matched_spec_id:
+            matched_spec_id = spec_id
         answers, _result, diagnostics = (
             fetch_preview_answers_with_retry(
                 session,
@@ -2148,6 +2458,8 @@ def fetch_platform_answers(
             )
         )
         if not answers:
+            if not matched_diagnostics:
+                matched_diagnostics = diagnostics
             print(
                 "⚠ Preview не отдал правильные ответы "
                 f"({diagnostics}) — пропускаю."
@@ -2160,12 +2472,24 @@ def fetch_platform_answers(
         )
         return answers
 
-    print("⚠ Подходящая спецификация с теми же заданиями не найдена.")
+    if matched_spec_id:
+        detail = matched_diagnostics or "ответов нет"
+        print(
+            f"⚠ Спецификация {matched_spec_id} совпала по набору "
+            "заданий, но сервер не отдал правильные ответы "
+            f"({detail}) — ответы из библиотеки получить не удалось."
+        )
+    else:
+        print(
+            "⚠ Подходящая спецификация с теми же заданиями не найдена."
+        )
     return {}
 
 
 def _is_task_correct(task: dict[str, Any]) -> bool:
-    feedback = task.get("answer_feedback") or {}
+    feedback = task.get("answer_feedback")
+    if not isinstance(feedback, dict):
+        feedback = {}
     score = task.get("score") or 0
     max_score = task.get("max_score") or 0
     if feedback.get("correctness") == "CORRECT":
@@ -2180,24 +2504,24 @@ def extract_correct_answers(
 ) -> dict[str, dict[str, Any]]:
     """Вернуть ответы только по заданиям, которые были зачтены верно."""
     answers: dict[str, dict[str, Any]] = {}
-    for group in result.get("results") or []:
-        for task in group.get("challenge_tasks") or []:
-            task_id = task.get("id")
-            user_answer = task.get("user_answer")
-            if not task_id or not isinstance(user_answer, dict):
-                continue
+    for task in _iter_result_tasks(result):
+        task_id = _task_result_id(task)
+        user_answer = task.get("user_answer")
+        if not task_id or not isinstance(user_answer, dict):
+            continue
 
-            if not _is_task_correct(task):
-                continue
+        if not _is_task_correct(task):
+            continue
 
-            payload = dict(user_answer)
-            payload.setdefault(
-                "@answer_type",
-                (task.get("answer") or {}).get("type"),
-            )
-            if not payload.get("@answer_type"):
-                continue
-            answers[str(task_id)] = payload
+        answer = task.get("answer")
+        payload = dict(user_answer)
+        payload.setdefault(
+            "@answer_type",
+            answer.get("type") if isinstance(answer, dict) else None,
+        )
+        if not payload.get("@answer_type"):
+            continue
+        answers[task_id] = payload
     return answers
 
 
