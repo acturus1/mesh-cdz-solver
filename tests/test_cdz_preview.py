@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
+import tempfile
 import time
 import unittest
 import urllib.parse
@@ -268,6 +270,31 @@ class PreviewTargetTest(unittest.TestCase):
         self.assertEqual(kwargs["params"], {"mode": cdz.PREVIEW_MODE})
         self.assertFalse(kwargs["allow_redirects"])
 
+    def test_preview_mode_override_is_sent(self) -> None:
+        query = urllib.parse.urlencode({"mode": "default", "actor": "a"})
+        location = f"/exam/challenge/157396635?{query}"
+        session = mock.MagicMock()
+        session.get.return_value = self._response(302, location)
+        with mock.patch.object(cdz, "ensure_uchebnik_token"):
+            target = cdz.create_preview_target(
+                session, make_auth(), "494976", preview_mode="default"
+            )
+
+        self.assertIsNotNone(target)
+        self.assertEqual(target[0], "157396635")
+        _args, kwargs = session.get.call_args
+        self.assertEqual(kwargs["params"], {"mode": "default"})
+
+    def test_unknown_preview_mode_is_rejected_before_request(self) -> None:
+        session = mock.MagicMock()
+        with mock.patch.object(cdz, "ensure_uchebnik_token") as ensure:
+            with self.assertRaises(cdz.CdzError):
+                cdz.create_preview_target(
+                    session, make_auth(), "494976", preview_mode="bad"
+                )
+        ensure.assert_not_called()
+        session.get.assert_not_called()
+
     def test_start_preview_attempt_uses_parsed_player(self) -> None:
         player = {
             "actor": "actor-1",
@@ -396,6 +423,613 @@ class FetchPreviewAnswersRetryTest(unittest.TestCase):
         fallback.assert_called_once()
 
 
+class SubmitAnswerFeedbackTest(unittest.TestCase):
+    def test_returns_parsed_feedback_json(self) -> None:
+        session = mock.MagicMock()
+        session.post.return_value = SimpleNamespace(
+            status_code=200,
+            ok=True,
+            text=(
+                '{"type":"SHOW_CORRECT_ANSWER","correctness":"INCORRECT",'
+                '"correct_answer":{"id":"opt-2"}}'
+            ),
+        )
+        with mock.patch.object(cdz, "ensure_uchebnik_token"):
+            ok, feedback = cdz.submit_answer_with_feedback(
+                session,
+                make_auth(),
+                802670213,
+                777,
+                {"@answer_type": "answer/single", "id": "opt-1"},
+                quiet=True,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(feedback["type"], "SHOW_CORRECT_ANSWER")
+        self.assertEqual(feedback["correct_answer"], {"id": "opt-2"})
+
+
+class PreviewCandidatesTest(unittest.TestCase):
+    def test_single_auto_candidates_follow_option_order(self) -> None:
+        task = make_real_task()
+        candidates = cdz.build_preview_candidates(
+            {str(task["id"]): task}
+        )[str(task["id"])]
+        self.assertEqual(
+            [payload["id"] for payload in candidates],
+            ["opt-1", "opt-2"],
+        )
+
+    def test_small_multiple_enumerates_nonempty_subsets(self) -> None:
+        task = {
+            "id": 802670214,
+            "answer": {
+                "type": "answer/multiple",
+                "options": [{"id": "a"}, {"id": "b"}],
+            },
+        }
+        candidates = cdz.auto_preview_candidates(task)
+        self.assertEqual(
+            [payload["ids"] for payload in candidates],
+            [["a"], ["b"], ["a", "b"]],
+        )
+
+    def test_candidate_file_loads_string_values_into_payloads(self) -> None:
+        task = {
+            "id": 802556234,
+            "answer": {"type": "answer/string"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "candidates.json"
+            path.write_text(
+                json.dumps({"802556234": ["2", "20"]}),
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+            with redirect_stdout(output):
+                loaded = cdz.load_preview_candidates_file(
+                    path, {"802556234": task}
+                )
+        self.assertEqual(
+            loaded,
+            {
+                "802556234": [
+                    {
+                        "@answer_type": "answer/string",
+                        "string": ["2"],
+                    },
+                    {
+                        "@answer_type": "answer/string",
+                        "string": ["20"],
+                    },
+                ]
+            },
+        )
+        self.assertIn("Preview-кандидаты загружены", output.getvalue())
+
+    def test_explicit_candidates_are_tried_before_auto(self) -> None:
+        task = make_real_task()
+        candidates = cdz.build_preview_candidates(
+            {str(task["id"]): task},
+            {str(task["id"]): ["opt-2"]},
+        )[str(task["id"])]
+        self.assertEqual(
+            [payload["id"] for payload in candidates],
+            ["opt-2", "opt-1"],
+        )
+
+
+class PreviewOracleTest(unittest.TestCase):
+    def _preview_attempt(self, task: dict, attempt_id: int) -> dict:
+        return {
+            "challenge_attempt_id": attempt_id,
+            "challenge_test_groups": [
+                {
+                    "challenge_tasks": [
+                        {
+                            "id": task["id"],
+                            "task_order": 1,
+                            "answer": task["answer"],
+                            "question_elements": [],
+                        }
+                    ]
+                }
+            ],
+        }
+
+    def _single_result(
+        self,
+        task: dict,
+        attempt_id: int,
+        submitted: dict[int, dict],
+    ) -> dict:
+        payload = submitted[attempt_id]
+        correct = payload.get("id") == "opt-2"
+        return {
+            "results": [
+                {
+                    "challenge_tasks": [
+                        {
+                            "id": task["id"],
+                            "answer": {
+                                "type": "answer/single",
+                                "right_answer": {"id": None},
+                            },
+                            "user_answer": payload,
+                            "answer_feedback": {
+                                "type": "JUST_CORRECTNESS",
+                                "correctness": (
+                                    "CORRECT" if correct else "INCORRECT"
+                                ),
+                            },
+                            "score": 1 if correct else 0,
+                            "max_score": 1,
+                        }
+                    ]
+                }
+            ]
+        }
+
+    def test_confirms_candidate_after_wrong_round(self) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        sent: dict[int, dict] = {}
+        attempt_no = {"value": 776}
+
+        def start(*_args, **_kwargs):
+            attempt_no["value"] += 1
+            return self._preview_attempt(task, attempt_no["value"])
+
+        def submit(
+            _session,
+            _auth,
+            _task_id,
+            attempt_id,
+            payload,
+            *,
+            quiet=False,
+        ):
+            sent[attempt_id] = payload
+            return True, {"type": "EMPTY"}
+
+        def result(_session, _auth, _preview_id, attempt_id):
+            return self._single_result(task, attempt_id, sent)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                side_effect=lambda *_a, **_k: ("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz, "start_preview_attempt", side_effect=start
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                side_effect=submit,
+            ) as submit_mock,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ) as complete,
+            mock.patch.object(
+                cdz, "fetch_attempt_result", side_effect=result
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                preview_mode="default",
+                max_rounds=6,
+                max_requests=50,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(
+            answers,
+            {
+                task_id: {
+                    "@answer_type": "answer/single",
+                    "id": "opt-2",
+                }
+            },
+        )
+        self.assertIn("раундов 2", diagnostics)
+        self.assertIn("подтверждено 1 из 1", diagnostics)
+        self.assertEqual(target.call_count, 2)
+        self.assertTrue(
+            all(
+                call.kwargs["preview_mode"] == "default"
+                for call in target.call_args_list
+            )
+        )
+        self.assertEqual(
+            [
+                call.args[4]["id"]
+                for call in submit_mock.call_args_list
+            ],
+            ["opt-1", "opt-2"],
+        )
+        self.assertEqual(complete.call_count, 2)
+
+    def test_immediate_correct_answer_feedback_is_confirmed(self) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz,
+                "start_preview_attempt",
+                return_value=self._preview_attempt(task, 777),
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                return_value=(
+                    True,
+                    {
+                        "type": "SHOW_CORRECT_ANSWER",
+                        "correctness": "INCORRECT",
+                        "correct_answer": {"id": "opt-2"},
+                    },
+                ),
+            ) as submit,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ),
+            mock.patch.object(
+                cdz, "fetch_attempt_result", return_value=make_result()
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                max_rounds=3,
+                max_requests=30,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(
+            answers,
+            {
+                task_id: {
+                    "@answer_type": "answer/single",
+                    "id": "opt-2",
+                }
+            },
+        )
+        self.assertEqual(target.call_count, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertIn("раундов 1", diagnostics)
+
+    def test_exhausted_candidates_are_reported(self) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        sent: dict[int, dict] = {}
+        attempt_no = {"value": 776}
+
+        def start(*_args, **_kwargs):
+            attempt_no["value"] += 1
+            return self._preview_attempt(task, attempt_no["value"])
+
+        def submit(
+            _session,
+            _auth,
+            _task_id,
+            attempt_id,
+            payload,
+            *,
+            quiet=False,
+        ):
+            sent[attempt_id] = payload
+            return True, {"type": "EMPTY"}
+
+        def result(_session, _auth, _preview_id, attempt_id):
+            return {
+                "results": [
+                    {
+                        "challenge_tasks": [
+                            {
+                                "id": task["id"],
+                                "answer": {
+                                    "type": "answer/single",
+                                    "right_answer": {"id": None},
+                                },
+                                "user_answer": sent[attempt_id],
+                                "answer_feedback": {
+                                    "type": "JUST_CORRECTNESS",
+                                    "correctness": "INCORRECT",
+                                },
+                                "score": 0,
+                                "max_score": 1,
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz, "start_preview_attempt", side_effect=start
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                side_effect=submit,
+            ) as submit_mock,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ),
+            mock.patch.object(
+                cdz, "fetch_attempt_result", side_effect=result
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                max_rounds=6,
+                max_requests=50,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(answers, {})
+        self.assertEqual(target.call_count, 2)
+        self.assertEqual(submit_mock.call_count, 2)
+        self.assertIn("кандидаты закончились: 802670213", diagnostics)
+        self.assertIn("отклонено кандидатов 2", diagnostics)
+
+    def test_round_cap_stops_testing_remaining_candidates(self) -> None:
+        task = make_real_task()
+        task["answer"]["options"] = [
+            {"id": "opt-1"},
+            {"id": "opt-2"},
+            {"id": "opt-3"},
+            {"id": "opt-4"},
+        ]
+        task_id = str(task["id"])
+        sent: dict[int, dict] = {}
+        attempt_no = {"value": 776}
+
+        def start(*_args, **_kwargs):
+            attempt_no["value"] += 1
+            return self._preview_attempt(task, attempt_no["value"])
+
+        def submit(
+            _session,
+            _auth,
+            _task_id,
+            attempt_id,
+            payload,
+            *,
+            quiet=False,
+        ):
+            sent[attempt_id] = payload
+            return True, {"type": "EMPTY"}
+
+        def result(_session, _auth, _preview_id, attempt_id):
+            payload = sent[attempt_id]
+            return {
+                "results": [
+                    {
+                        "challenge_tasks": [
+                            {
+                                "id": task["id"],
+                                "user_answer": payload,
+                                "answer_feedback": {
+                                    "type": "JUST_CORRECTNESS",
+                                    "correctness": "INCORRECT",
+                                },
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz, "start_preview_attempt", side_effect=start
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                side_effect=submit,
+            ) as submit_mock,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ),
+            mock.patch.object(
+                cdz, "fetch_attempt_result", side_effect=result
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                max_rounds=2,
+                max_requests=50,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(answers, {})
+        self.assertEqual(target.call_count, 2)
+        self.assertEqual(submit_mock.call_count, 2)
+        self.assertIn("лимит раундов preview-oracle", diagnostics)
+        self.assertNotIn("кандидаты закончились", diagnostics)
+        self.assertIn("отклонено кандидатов 2", diagnostics)
+
+    def test_request_cap_limits_submissions_and_returns_no_guess(self) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        sent: dict[int, dict] = {}
+        attempt_no = {"value": 776}
+
+        def start(*_args, **_kwargs):
+            attempt_no["value"] += 1
+            return self._preview_attempt(task, attempt_no["value"])
+
+        def submit(
+            _session,
+            _auth,
+            _task_id,
+            attempt_id,
+            payload,
+            *,
+            quiet=False,
+        ):
+            sent[attempt_id] = payload
+            return True, {"type": "EMPTY"}
+
+        def result(_session, _auth, _preview_id, attempt_id):
+            return self._single_result(task, attempt_id, sent)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz, "start_preview_attempt", side_effect=start
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                side_effect=submit,
+            ) as submit_mock,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ),
+            mock.patch.object(
+                cdz, "fetch_attempt_result", side_effect=result
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                max_rounds=6,
+                max_requests=5,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(answers, {})
+        self.assertEqual(target.call_count, 1)
+        self.assertEqual(submit_mock.call_count, 1)
+        self.assertIn("запросов 5", diagnostics)
+        self.assertIn("лимит запросов preview-oracle", diagnostics)
+
+    def test_unsupported_type_without_candidates_is_not_guessed(self) -> None:
+        task = {
+            "id": 99,
+            "answer": {
+                "type": "answer/order",
+                "options": [{"id": "a"}, {"id": "b"}],
+            },
+        }
+        with (
+            mock.patch.object(cdz, "create_preview_target") as target,
+            mock.patch.object(
+                cdz, "submit_answer_with_feedback"
+            ) as submit,
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(), make_auth(), "573531", {"99": task}
+            )
+
+        self.assertFalse(matched)
+        self.assertEqual(answers, {})
+        self.assertIn("99 (answer/order)", diagnostics)
+        target.assert_not_called()
+        submit.assert_not_called()
+
+    def test_no_verdict_result_is_not_treated_as_answer(self) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "create_preview_target",
+                return_value=("preview-1", {}),
+            ) as target,
+            mock.patch.object(
+                cdz,
+                "start_preview_attempt",
+                return_value=self._preview_attempt(task, 777),
+            ),
+            mock.patch.object(
+                cdz,
+                "submit_answer_with_feedback",
+                return_value=(True, {"type": "EMPTY"}),
+            ) as submit,
+            mock.patch.object(
+                cdz, "complete_attempt", return_value={}
+            ),
+            mock.patch.object(
+                cdz, "fetch_attempt_result", return_value=make_result()
+            ),
+            mock.patch.object(cdz, "fetch_task_answers", return_value=None),
+            redirect_stdout(output),
+        ):
+            answers, matched, diagnostics = cdz.run_preview_oracle(
+                object(),
+                make_auth(),
+                "573531",
+                {task_id: task},
+                max_rounds=4,
+                max_requests=40,
+                retry_delay=0,
+            )
+
+        self.assertTrue(matched)
+        self.assertEqual(answers, {})
+        self.assertEqual(target.call_count, 1)
+        self.assertEqual(submit.call_count, 1)
+        self.assertIn("подтверждено 0 из 1", diagnostics)
+        self.assertIn("сервер не дал вердикта", diagnostics)
+
+
 class FetchPlatformAnswersTest(unittest.TestCase):
     def test_reports_hidden_answers_instead_of_spec_not_found(self) -> None:
         task = make_real_task()
@@ -512,6 +1146,106 @@ class FetchPlatformAnswersTest(unittest.TestCase):
         self.assertIn(
             "Подходящая спецификация с теми же заданиями не найдена", text
         )
+
+    def test_oracle_returns_confirmed_answers_with_requested_mode(
+        self,
+    ) -> None:
+        task = make_real_task()
+        task_id = str(task["id"])
+        tasks = [({"id": 1}, task)]
+        confirmed = {
+            task_id: {
+                "@answer_type": "answer/single",
+                "id": "opt-2",
+            }
+        }
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                cdz,
+                "find_test_specifications",
+                return_value=[{"id": "494976", "name": "Тест"}],
+            ),
+            mock.patch.object(
+                cdz,
+                "run_preview_oracle",
+                return_value=(
+                    confirmed,
+                    True,
+                    "раундов 2; запросов 9; подтверждено 1 из 1",
+                ),
+            ) as oracle,
+            mock.patch.object(cdz, "create_preview_target") as target,
+            redirect_stdout(output),
+        ):
+            answers = cdz.fetch_platform_answers(
+                object(),
+                make_auth(),
+                "157397259",
+                tasks,
+                title="Тест",
+                subject_ids=[1],
+                preview_mode="default",
+                preview_oracle=True,
+            )
+
+        self.assertEqual(answers, confirmed)
+        target.assert_not_called()
+        kwargs = oracle.call_args.kwargs
+        self.assertEqual(kwargs["preview_mode"], "default")
+        self.assertIn(task_id, kwargs["candidates_by_task"])
+        self.assertIn("Preview-oracle", output.getvalue())
+
+
+class PreviewCliValidationTest(unittest.TestCase):
+    def test_parser_accepts_preview_oracle_flags(self) -> None:
+        args = cdz.build_parser().parse_args(
+            [
+                "auto",
+                "--preview-oracle",
+                "--preview-mode",
+                "default",
+                "--preview-rounds",
+                "3",
+                "--preview-max-requests",
+                "20",
+                "--preview-candidates",
+                "candidates.json",
+            ]
+        )
+        self.assertTrue(args.preview_oracle)
+        self.assertEqual(args.preview_mode, "default")
+        self.assertEqual(args.preview_oracle_rounds, 3)
+        self.assertEqual(args.preview_oracle_max_requests, 20)
+        self.assertEqual(args.preview_candidates, "candidates.json")
+
+    def test_run_auto_rejects_dry_run_with_oracle(self) -> None:
+        with self.assertRaises(cdz.CdzError):
+            cdz.run_auto(
+                object(),
+                make_auth(),
+                challenge_id="1",
+                attempt=None,
+                item=None,
+                player=None,
+                save_path=None,
+                dry_run=True,
+                preview_oracle=True,
+            )
+
+    def test_run_auto_rejects_no_platform_with_oracle(self) -> None:
+        with self.assertRaises(cdz.CdzError):
+            cdz.run_auto(
+                object(),
+                make_auth(),
+                challenge_id="1",
+                attempt=None,
+                item=None,
+                player=None,
+                save_path=None,
+                platform=False,
+                preview_oracle=True,
+            )
 
 
 if __name__ == "__main__":

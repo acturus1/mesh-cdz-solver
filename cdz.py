@@ -45,6 +45,7 @@ import time
 import uuid
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from itertools import combinations
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -119,6 +120,10 @@ PREVIEW_URL = (
     f"{REST_SECURE}/challenge/specification/{{spec_id}}/preview"
 )
 PREVIEW_MODE = "preview_olympiad"
+PREVIEW_MODES = ("default", "preview_olympiad")
+PREVIEW_ORACLE_MAX_ROUNDS = 8
+PREVIEW_ORACLE_MAX_REQUESTS = 160
+PREVIEW_ORACLE_MAX_MULTIPLE_OPTIONS = 4
 TASK_ANSWERS_URL = f"{REST_SECURE}/challenge/task/answers"
 ANSWER_BANK_PATH = ROOT / "answers" / "task_answers.json"
 WRONG_ANSWERS_PATH = ROOT / "answers" / "wrong_answers.json"
@@ -2090,14 +2095,19 @@ def create_preview_target(
     session: requests.Session,
     auth: UchebnikSession,
     spec_id: Any,
+    *,
+    preview_mode: str = PREVIEW_MODE,
 ) -> tuple[str, dict[str, str]] | None:
     """Создать preview-чемпионат и вернуть его id и параметры страницы."""
+    if preview_mode not in PREVIEW_MODES:
+        raise CdzError(f"Неизвестный preview-режим: {preview_mode}")
     ensure_uchebnik_token(session, auth)
     url = PREVIEW_URL.format(spec_id=spec_id)
+    params = {"mode": preview_mode}
     resp = session.get(
         url,
         headers=test_headers(auth),
-        params={"mode": PREVIEW_MODE},
+        params=params,
         timeout=60,
         allow_redirects=False,
     )
@@ -2106,7 +2116,7 @@ def create_preview_target(
         resp = session.get(
             url,
             headers=test_headers(auth),
-            params={"mode": PREVIEW_MODE},
+            params=params,
             timeout=60,
             allow_redirects=False,
         )
@@ -2152,9 +2162,13 @@ def create_preview_challenge(
     session: requests.Session,
     auth: UchebnikSession,
     spec_id: Any,
+    *,
+    preview_mode: str = PREVIEW_MODE,
 ) -> str | None:
     """Создать preview-чемпионат по спецификации и вернуть его id."""
-    target = create_preview_target(session, auth, spec_id)
+    target = create_preview_target(
+        session, auth, spec_id, preview_mode=preview_mode
+    )
     return target[0] if target else None
 
 
@@ -2324,6 +2338,622 @@ def fetch_preview_answers_with_retry(
     return {}, last_result, last_summary
 
 
+@dataclass
+class PreviewOracleBudget:
+    """Ограничители запросов и раундов preview-oracle."""
+
+    max_rounds: int = PREVIEW_ORACLE_MAX_ROUNDS
+    max_requests: int = PREVIEW_ORACLE_MAX_REQUESTS
+    rounds: int = 0
+    requests: int = 0
+
+    @property
+    def remaining_requests(self) -> int:
+        return max(0, self.max_requests - self.requests)
+
+    def take_round(self) -> bool:
+        if self.rounds >= self.max_rounds:
+            return False
+        self.rounds += 1
+        return True
+
+    def take_request(self, count: int = 1) -> bool:
+        if count <= 0:
+            return True
+        if self.requests + count > self.max_requests:
+            return False
+        self.requests += count
+        return True
+
+
+def _validated_preview_payload(
+    task: dict[str, Any], payload: Any
+) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    candidate = dict(payload)
+    candidate.setdefault("@answer_type", answer_type(task))
+    ok, _reason = validate_answer_payload(task, candidate)
+    return candidate if ok else None
+
+
+def _preview_feedback_answer(
+    task: dict[str, Any], feedback: Any
+) -> dict[str, Any] | None:
+    if not isinstance(feedback, dict):
+        return None
+    correct = feedback.get("correct_answer")
+    if not isinstance(correct, dict) or not _has_answer_value(correct):
+        return None
+    return _validated_preview_payload(task, correct)
+
+
+def _preview_feedback_verdict(feedback: Any) -> str:
+    if not isinstance(feedback, dict):
+        return "unknown"
+    feedback_type = str(feedback.get("type") or "")
+    correctness = str(feedback.get("correctness") or "").upper()
+    if (
+        feedback_type not in ("JUST_CORRECTNESS", "SHOW_CORRECT_ANSWER")
+        and not correctness
+    ):
+        return "unknown"
+    if correctness == "CORRECT":
+        return "correct"
+    if correctness in ("INCORRECT", "PARTIALLY_CORRECT"):
+        return "wrong"
+    return "unknown"
+
+
+def _preview_task_verdict(task: dict[str, Any] | None) -> str:
+    if not isinstance(task, dict):
+        return "unknown"
+    feedback = task.get("answer_feedback")
+    verdict = _preview_feedback_verdict(feedback)
+    if verdict != "unknown":
+        return verdict
+    score = task.get("score")
+    max_score = task.get("max_score")
+    if (
+        isinstance(score, (int, float))
+        and not isinstance(score, bool)
+        and isinstance(max_score, (int, float))
+        and not isinstance(max_score, bool)
+        and max_score > 0
+    ):
+        return "correct" if score >= max_score else "wrong"
+    if _is_task_correct(task):
+        return "correct"
+    return "unknown"
+
+
+def auto_preview_candidates(task: dict[str, Any]) -> list[dict[str, Any]]:
+    """Автоматически предложить кандидатов для single/small multiple."""
+    task_type = answer_type(task)
+    options = (task.get("answer") or {}).get("options") or []
+    option_ids = [
+        str(option.get("id"))
+        for option in options
+        if isinstance(option, dict)
+        and option.get("id") is not None
+        and str(option.get("id")).strip()
+    ]
+    if task_type == "answer/single":
+        payloads = [
+            {"@answer_type": "answer/single", "id": option_id}
+            for option_id in option_ids
+        ]
+        return [
+            payload
+            for payload in payloads
+            if _validated_preview_payload(task, payload) is not None
+        ]
+
+    if task_type == "answer/multiple" and (
+        0 < len(option_ids) <= PREVIEW_ORACLE_MAX_MULTIPLE_OPTIONS
+    ):
+        unique_ids = list(dict.fromkeys(option_ids))
+        payloads: list[dict[str, Any]] = []
+        for size in range(1, len(unique_ids) + 1):
+            for combo in combinations(unique_ids, size):
+                payload = {
+                    "@answer_type": "answer/multiple",
+                    "ids": list(combo),
+                }
+                if _validated_preview_payload(task, payload) is not None:
+                    payloads.append(payload)
+        return payloads
+    return []
+
+
+def _coerce_preview_candidate(
+    task: dict[str, Any], value: Any
+) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        payload: dict[str, Any] | None = dict(value)
+    elif (
+        isinstance(value, (str, int, float))
+        and not isinstance(value, bool)
+    ):
+        payload = build_answer(task, str(value).strip())
+    else:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    payload.setdefault("@answer_type", answer_type(task))
+    ok, reason = validate_answer_payload(task, payload)
+    if not ok:
+        print(
+            f"⚠ Preview-кандидат для задания {task.get('id')} "
+            f"не подходит: {reason}."
+        )
+        return None
+    return payload
+
+
+def normalize_preview_candidates(
+    tasks_by_id: dict[str, dict[str, Any]],
+    raw_candidates: dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Проверить явные кандидаты из файла или переданного словаря."""
+    normalized: dict[str, list[dict[str, Any]]] = {}
+    if not raw_candidates:
+        return normalized
+    if not isinstance(raw_candidates, dict):
+        raise CdzError("Кандидаты preview должны быть JSON-объектом.")
+
+    for task_id in sorted(set(map(str, raw_candidates)) - set(tasks_by_id)):
+        print(
+            f"⚠ Preview-кандидаты: неизвестное задание {task_id} — "
+            "пропускаю."
+        )
+
+    for key, raw_value in raw_candidates.items():
+        task_id = str(key)
+        task = tasks_by_id.get(task_id)
+        if task is None:
+            continue
+        values = raw_value if isinstance(raw_value, list) else [raw_value]
+        seen: set[str] = set()
+        payloads: list[dict[str, Any]] = []
+        for value in values:
+            payload = _coerce_preview_candidate(task, value)
+            if payload is None:
+                continue
+            marker = _answer_key(payload)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            payloads.append(payload)
+        normalized[task_id] = payloads
+    return normalized
+
+
+def build_preview_candidates(
+    tasks_by_id: dict[str, dict[str, Any]],
+    extra_candidates: dict[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Собрать кандидатов: явные из файла, затем автоподбор."""
+    explicit = normalize_preview_candidates(tasks_by_id, extra_candidates)
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    for task_id, task in tasks_by_id.items():
+        seen: set[str] = set()
+        payloads: list[dict[str, Any]] = []
+
+        def add(payload: dict[str, Any]) -> None:
+            marker = _answer_key(payload)
+            if marker in seen:
+                return
+            seen.add(marker)
+            payloads.append(payload)
+
+        for payload in explicit.get(task_id, []):
+            add(payload)
+        for payload in auto_preview_candidates(task):
+            add(payload)
+        candidates[task_id] = payloads
+    return candidates
+
+
+def load_preview_candidates_file(
+    path: Path,
+    tasks_by_id: dict[str, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Загрузить JSON с кандидатами ответов для preview-oracle."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CdzError(
+            f"Не удалось прочитать preview-кандидаты {path}: {exc}"
+        ) from exc
+    if isinstance(raw, dict) and isinstance(raw.get("candidates"), dict):
+        raw = raw["candidates"]
+    if not isinstance(raw, dict):
+        raise CdzError(
+            f"Файл preview-кандидатов {path} должен быть JSON-объектом "
+            "вида {task_id: [кандидат, ...]}."
+        )
+    normalized = normalize_preview_candidates(tasks_by_id, raw)
+    total = sum(len(values) for values in normalized.values())
+    print(
+        f"Preview-кандидаты загружены: {path} "
+        f"(заданий {len(normalized)}, кандидатов {total})."
+    )
+    return normalized
+
+
+def _coerce_oracle_candidates(
+    tasks_by_id: dict[str, dict[str, Any]],
+    candidates_by_task: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    prepared: dict[str, list[dict[str, Any]]] = {}
+    for task_id, task in tasks_by_id.items():
+        seen: set[str] = set()
+        payloads: list[dict[str, Any]] = []
+        for raw_payload in candidates_by_task.get(task_id, []) or []:
+            payload = _validated_preview_payload(task, raw_payload)
+            if payload is None:
+                continue
+            marker = _answer_key(payload)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            payloads.append(payload)
+        prepared[task_id] = payloads
+    return prepared
+
+
+def run_preview_oracle(
+    session: requests.Session,
+    auth: UchebnikSession,
+    spec_id: Any,
+    tasks_by_id: dict[str, dict[str, Any]],
+    *,
+    preview_mode: str = PREVIEW_MODE,
+    candidates_by_task: dict[str, list[dict[str, Any]]] | None = None,
+    extra_candidates: dict[str, Any] | None = None,
+    budget: PreviewOracleBudget | None = None,
+    max_rounds: int = PREVIEW_ORACLE_MAX_ROUNDS,
+    max_requests: int = PREVIEW_ORACLE_MAX_REQUESTS,
+    retry_delay: float = 0.7,
+) -> tuple[dict[str, dict[str, Any]], bool, str]:
+    """Проверить кандидатов в отдельных preview-попытках.
+
+    Возвращает подтверждённые сервером ответы, совпал ли набор заданий
+    спецификации и краткую диагностику без самих ответов.
+    """
+    if preview_mode not in PREVIEW_MODES:
+        raise CdzError(f"Неизвестный preview-режим: {preview_mode}")
+    if max_rounds < 1:
+        raise CdzError("Максимум раундов preview-oracle должен быть >= 1.")
+    if max_requests < 1:
+        raise CdzError("Максимум запросов preview-oracle должен быть >= 1.")
+    if budget is None:
+        budget = PreviewOracleBudget(
+            max_rounds=max_rounds, max_requests=max_requests
+        )
+    elif budget.max_rounds < 1 or budget.max_requests < 1:
+        raise CdzError("Лимиты preview-oracle должны быть >= 1.")
+
+    if candidates_by_task is None:
+        candidates_by_task = build_preview_candidates(
+            tasks_by_id, extra_candidates
+        )
+    prepared = _coerce_oracle_candidates(tasks_by_id, candidates_by_task)
+
+    real_ids = set(tasks_by_id)
+    task_order = list(tasks_by_id)
+    initial_counts = {
+        task_id: len(prepared.get(task_id) or [])
+        for task_id in task_order
+    }
+    pending = {
+        task_id: list(prepared.get(task_id) or [])
+        for task_id in task_order
+    }
+    if not any(pending.values()):
+        missing_desc = ", ".join(
+            f"{task_id} ({answer_type(tasks_by_id[task_id]) or '?'})"
+            for task_id in task_order
+            if initial_counts[task_id] == 0
+        )
+        return {}, False, (
+            f"нет кандидатов для проверки: {missing_desc}; "
+            "автоподбор поддерживает answer/single и небольшой "
+            "answer/multiple"
+        )
+
+    confirmed: dict[str, dict[str, Any]] = {}
+    matched = False
+    rejected_total = 0
+    stop_reason = ""
+
+    while True:
+        active = [
+            task_id
+            for task_id in task_order
+            if task_id not in confirmed and pending.get(task_id)
+        ]
+        if not active:
+            break
+        if budget.rounds >= budget.max_rounds:
+            stop_reason = "лимит раундов preview-oracle"
+            break
+        if budget.remaining_requests < 5:
+            stop_reason = "лимит запросов preview-oracle"
+            break
+
+        allowed = min(len(active), budget.remaining_requests - 4)
+        if allowed <= 0:
+            stop_reason = "лимит запросов preview-oracle"
+            break
+        round_tasks = active[:allowed]
+        if not budget.take_round():
+            stop_reason = "лимит раундов preview-oracle"
+            break
+        if not budget.take_request():
+            stop_reason = "лимит запросов preview-oracle"
+            break
+
+        print(
+            f"\n→ Preview-oracle раунд {budget.rounds}/"
+            f"{budget.max_rounds}: проверяю заданий "
+            f"{len(round_tasks)} из {len(active)}."
+        )
+        try:
+            target = create_preview_target(
+                session,
+                auth,
+                spec_id,
+                preview_mode=preview_mode,
+            )
+        except (CdzError, requests.RequestException) as exc:
+            stop_reason = f"ошибка создания preview: {exc}"
+            break
+        if not target:
+            stop_reason = "не удалось создать preview"
+            break
+        preview_id, preview_player = target
+
+        if not budget.take_request():
+            stop_reason = "лимит запросов preview-oracle"
+            break
+        try:
+            preview_attempt = start_preview_attempt(
+                session, auth, preview_id, preview_player
+            )
+        except (CdzError, requests.RequestException) as exc:
+            stop_reason = f"ошибка запуска preview: {exc}"
+            break
+
+        preview_tasks = all_tasks(preview_attempt)
+        preview_ids = {
+            str(task.get("id")) for _group, task in preview_tasks
+        }
+        attempt_id = (
+            preview_attempt.get("challenge_attempt_id")
+            or preview_attempt.get("id")
+        )
+        if not attempt_id:
+            stop_reason = "preview-попытка не содержит id"
+            break
+
+        if preview_ids != real_ids:
+            if budget.take_request():
+                try:
+                    complete_attempt(session, auth, preview_id)
+                except (CdzError, requests.RequestException):
+                    pass
+            missing = len(real_ids - preview_ids)
+            extra = len(preview_ids - real_ids)
+            return {}, False, (
+                "набор заданий не совпал: "
+                f"нет {missing}, лишних {extra}"
+            )
+
+        matched = True
+        submitted: dict[str, dict[str, Any]] = {}
+        immediate_verdicts: dict[str, str] = {}
+        for task_id in round_tasks:
+            if budget.remaining_requests <= 2:
+                stop_reason = "лимит запросов preview-oracle"
+                break
+            task = tasks_by_id[task_id]
+            if not pending.get(task_id):
+                continue
+            candidate = _validated_preview_payload(
+                task, pending[task_id][0]
+            )
+            if candidate is None:
+                pending[task_id].pop(0)
+                rejected_total += 1
+                continue
+            if not budget.take_request():
+                stop_reason = "лимит запросов preview-oracle"
+                break
+            ok, feedback = submit_answer_with_feedback(
+                session,
+                auth,
+                task.get("id", task_id),
+                attempt_id,
+                candidate,
+                quiet=True,
+            )
+            if not ok:
+                print(
+                    "⚠ Preview-oracle: не удалось отправить кандидата "
+                    f"для задания {task_id}."
+                )
+                continue
+            submitted[task_id] = candidate
+            verdict = _preview_feedback_verdict(feedback)
+            immediate_verdicts[task_id] = verdict
+            revealed = _preview_feedback_answer(task, feedback)
+            if revealed is not None and task_id not in confirmed:
+                confirmed[task_id] = revealed
+                pending[task_id] = []
+            elif verdict == "correct" and task_id not in confirmed:
+                confirmed[task_id] = candidate
+                pending[task_id] = []
+
+        if not budget.take_request():
+            stop_reason = "лимит запросов preview-oracle"
+            break
+        try:
+            completed = complete_attempt(session, auth, preview_id)
+        except (CdzError, requests.RequestException) as exc:
+            logger.warning(
+                "Preview-oracle: ошибка завершения preview-попытки: %s",
+                exc,
+            )
+            completed = None
+        if completed is None:
+            stop_reason = "не удалось завершить preview-попытку"
+            break
+
+        result: dict[str, Any] | None = None
+        for result_try in range(3):
+            if budget.remaining_requests <= 0 or not budget.take_request():
+                stop_reason = "лимит запросов preview-oracle"
+                break
+            try:
+                fetched = fetch_attempt_result(
+                    session, auth, preview_id, attempt_id
+                )
+            except (CdzError, requests.RequestException) as exc:
+                logger.warning(
+                    "Preview-oracle: ошибка результата preview: %s", exc
+                )
+                fetched = None
+            if fetched is not None:
+                result = fetched
+                if _iter_result_tasks(fetched):
+                    break
+            if (
+                result_try < 2
+                and budget.remaining_requests > 0
+                and retry_delay > 0
+            ):
+                time.sleep(retry_delay)
+                if budget.remaining_requests <= 0:
+                    stop_reason = "лимит запросов preview-oracle"
+                    break
+        if (
+            (result is None or not _iter_result_tasks(result))
+            and budget.remaining_requests > 0
+            and budget.take_request()
+        ):
+            try:
+                fallback = fetch_task_answers(
+                    session, auth, preview_id, attempt_id
+                )
+            except (CdzError, requests.RequestException) as exc:
+                logger.warning(
+                    "Preview-oracle: ошибка task/answers: %s", exc
+                )
+                fallback = None
+            if fallback is not None:
+                result = fallback
+
+        if result is None:
+            if not stop_reason:
+                stop_reason = "результат preview недоступен"
+            break
+
+        before_confirmed = len(confirmed)
+        before_rejected = rejected_total
+
+        revealed_answers = extract_preview_answers(
+            result, tasks_by_id, verbose=False
+        )
+        for task_id, payload in revealed_answers.items():
+            if task_id in confirmed or task_id not in tasks_by_id:
+                continue
+            valid = _validated_preview_payload(
+                tasks_by_id[task_id], payload
+            )
+            if valid is not None:
+                confirmed[task_id] = valid
+                pending[task_id] = []
+
+        for task_id, payload in extract_correct_answers(result).items():
+            if task_id in confirmed or task_id not in tasks_by_id:
+                continue
+            valid = _validated_preview_payload(
+                tasks_by_id[task_id], payload
+            )
+            if valid is not None:
+                confirmed[task_id] = valid
+                pending[task_id] = []
+
+        result_tasks: dict[str, dict[str, Any]] = {}
+        for task in _iter_result_tasks(result):
+            task_id = _task_result_id(task)
+            if task_id:
+                result_tasks[task_id] = task
+
+        for task_id, candidate in submitted.items():
+            if task_id in confirmed:
+                continue
+            result_task = result_tasks.get(task_id)
+            verdict = _preview_task_verdict(result_task)
+            if verdict == "unknown":
+                verdict = immediate_verdicts.get(task_id, "unknown")
+            if verdict == "correct":
+                confirmed[task_id] = candidate
+                pending[task_id] = []
+            elif verdict == "wrong":
+                if pending.get(task_id):
+                    pending[task_id].pop(0)
+                    rejected_total += 1
+
+        last_round_confirmed = len(confirmed) - before_confirmed
+        last_round_rejected = rejected_total - before_rejected
+        print(
+            "   Подтверждено всего: "
+            f"{len(confirmed)}/{len(task_order)}; "
+            f"в раунде +{last_round_confirmed} ответов, "
+            f"отклонено кандидатов {last_round_rejected}."
+        )
+        if (
+            len(confirmed) == before_confirmed
+            and rejected_total == before_rejected
+        ):
+            stop_reason = "сервер не дал вердикта по проверенным ответам"
+            break
+
+    exhausted = [
+        task_id
+        for task_id in task_order
+        if task_id not in confirmed
+        and initial_counts[task_id] > 0
+        and not pending.get(task_id)
+    ]
+    missing = [
+        task_id for task_id in task_order if initial_counts[task_id] == 0
+    ]
+    parts = [
+        f"раундов {budget.rounds}",
+        f"запросов {budget.requests}",
+        f"подтверждено {len(confirmed)} из {len(task_order)}",
+    ]
+    if rejected_total:
+        parts.append(f"отклонено кандидатов {rejected_total}")
+    if exhausted:
+        parts.append(
+            "кандидаты закончились: " + ", ".join(exhausted)
+        )
+    if missing:
+        parts.append("нет кандидатов: " + ", ".join(missing))
+    if stop_reason:
+        parts.append(stop_reason)
+    diagnostics = "; ".join(parts)
+    logger.info(
+        "Preview-oracle spec_id=%s: %s", spec_id, diagnostics
+    )
+    return confirmed, matched, diagnostics
+
+
 def fetch_platform_answers(
     session: requests.Session,
     auth: UchebnikSession,
@@ -2334,18 +2964,69 @@ def fetch_platform_answers(
     fallback_title: str = "",
     subject_ids: Iterable[Any] | None = None,
     max_specs: int = 5,
+    preview_mode: str = PREVIEW_MODE,
+    preview_oracle: bool = False,
+    preview_candidates: dict[str, Any] | None = None,
+    preview_oracle_rounds: int = PREVIEW_ORACLE_MAX_ROUNDS,
+    preview_oracle_max_requests: int = PREVIEW_ORACLE_MAX_REQUESTS,
 ) -> dict[str, dict[str, Any]]:
     """Найти ответы через preview-режим спецификации из библиотеки.
 
     Возвращает пустой словарь, если спецификация не найдена, не совпала
     по набору заданий или сервер скрыл правильные ответы (диагностика
-    печатается в stdout).
+    печатается в stdout). С preview_oracle дополнительно проверяет
+    кандидатов в отдельных preview-попытках и принимает только ответы,
+    подтверждённые сервером.
     """
+    if preview_mode not in PREVIEW_MODES:
+        raise CdzError(f"Неизвестный preview-режим: {preview_mode}")
+    if preview_oracle:
+        if preview_oracle_rounds < 1:
+            raise CdzError(
+                "Максимум раундов preview-oracle должен быть >= 1."
+            )
+        if preview_oracle_max_requests < 1:
+            raise CdzError(
+                "Максимум запросов preview-oracle должен быть >= 1."
+            )
+
     tasks_by_id = {
         str(task.get("id")): task for _group, task in tasks
     }
     if not tasks_by_id:
         return {}
+
+    use_oracle = bool(preview_oracle)
+    oracle_candidates: dict[str, list[dict[str, Any]]] = {}
+    oracle_budget: PreviewOracleBudget | None = None
+    if use_oracle:
+        oracle_candidates = build_preview_candidates(
+            tasks_by_id, preview_candidates
+        )
+        unsupported = [
+            f"{task_id} ({answer_type(task) or '?'})"
+            for task_id, task in tasks_by_id.items()
+            if not oracle_candidates.get(task_id)
+        ]
+        if unsupported:
+            print(
+                "⚠ Preview-oracle: нет кандидатов для заданий: "
+                + ", ".join(unsupported)
+                + ". Автоподбор поддерживает answer/single и небольшой "
+                "answer/multiple; для остальных типов передай "
+                "--preview-candidates."
+            )
+        if not any(oracle_candidates.values()):
+            print(
+                "⚠ Preview-oracle: кандидатов нет — проверяю только "
+                "обычный preview без подбора."
+            )
+            use_oracle = False
+        else:
+            oracle_budget = PreviewOracleBudget(
+                max_rounds=preview_oracle_rounds,
+                max_requests=preview_oracle_max_requests,
+            )
 
     subjects = {str(value) for value in (subject_ids or [])}
     resolved_title = str(title or "").strip()
@@ -2403,7 +3084,56 @@ def fetch_platform_answers(
         name = candidate.get("name") or candidate.get("title") or ""
         print(f"\n→ Проверяю спецификацию {spec_id}: {name}")
 
-        target = create_preview_target(session, auth, spec_id)
+        if use_oracle:
+            answers, oracle_matched, oracle_diagnostics = (
+                run_preview_oracle(
+                    session,
+                    auth,
+                    spec_id,
+                    tasks_by_id,
+                    preview_mode=preview_mode,
+                    candidates_by_task=oracle_candidates,
+                    budget=oracle_budget,
+                )
+            )
+            if oracle_matched:
+                if not matched_spec_id:
+                    matched_spec_id = spec_id
+                if not matched_diagnostics:
+                    matched_diagnostics = oracle_diagnostics
+            if answers:
+                print(
+                    f"✓ Preview-oracle спецификации {spec_id}: "
+                    f"подтверждено ответов {len(answers)} из {len(real_ids)}."
+                )
+                return answers
+            if oracle_matched:
+                print(
+                    f"⚠ Preview-oracle спецификации {spec_id} не подтвердил "
+                    f"ответы ({oracle_diagnostics}) — пропускаю."
+                )
+                break
+            print(
+                f"⚠ Preview-oracle спецификации {spec_id}: "
+                f"{oracle_diagnostics} — пропускаю."
+            )
+            if (
+                oracle_budget is not None
+                and (
+                    oracle_budget.rounds >= oracle_budget.max_rounds
+                    or oracle_budget.remaining_requests < 5
+                )
+            ):
+                print(
+                    "⚠ Лимит preview-oracle исчерпан — остальные "
+                    "спецификации не проверяю."
+                )
+                break
+            continue
+
+        target = create_preview_target(
+            session, auth, spec_id, preview_mode=preview_mode
+        )
         if not target:
             continue
         preview_id, preview_player = target
@@ -2474,11 +3204,18 @@ def fetch_platform_answers(
 
     if matched_spec_id:
         detail = matched_diagnostics or "ответов нет"
-        print(
-            f"⚠ Спецификация {matched_spec_id} совпала по набору "
-            "заданий, но сервер не отдал правильные ответы "
-            f"({detail}) — ответы из библиотеки получить не удалось."
-        )
+        if use_oracle:
+            print(
+                f"⚠ Спецификация {matched_spec_id} совпала по набору "
+                "заданий, но preview-oracle не подтвердил правильные "
+                f"ответы ({detail})."
+            )
+        else:
+            print(
+                f"⚠ Спецификация {matched_spec_id} совпала по набору "
+                "заданий, но сервер не отдал правильные ответы "
+                f"({detail}) — ответы из библиотеки получить не удалось."
+            )
     else:
         print(
             "⚠ Подходящая спецификация с теми же заданиями не найдена."
@@ -4196,7 +4933,7 @@ def print_and_save_external_prompt(
 # ---------------------------------------------------------------------------
 
 
-def submit_answer(
+def submit_answer_with_feedback(
     session: requests.Session,
     auth: UchebnikSession,
     task_id: Any,
@@ -4204,7 +4941,9 @@ def submit_answer(
     payload: dict[str, Any],
     *,
     dry_run: bool = False,
-) -> bool:
+    quiet: bool = False,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Отправить ответ и вернуть JSON-фидбек, если сервер его прислал."""
     body = {
         "challenge_task_id": int(task_id),
         "challenge_attempt_id": (
@@ -4223,7 +4962,7 @@ def submit_answer(
         print("\n[dry-run] Ответ не отправлен:")
         print(json.dumps(body, ensure_ascii=False, indent=2))
         logger.info("dry-run: ответ для задания %s не отправлен", task_id)
-        return True
+        return True, None
 
     boundary = "----geckoformboundary" + uuid.uuid4().hex
     body_str = (
@@ -4263,13 +5002,13 @@ def submit_answer(
             "submit_answer: сетевая ошибка для задания %s: %s", task_id, exc
         )
         print(f"✗ Сетевая ошибка: {exc}")
-        return False
+        return False, None
     except CdzError as exc:
         logger.warning(
             "submit_answer: ошибка отправки задания %s: %s", task_id, exc
         )
         print(f"✗ Не удалось отправить ответ: {exc}")
-        return False
+        return False, None
 
     logger.debug(
         "submit_answer: HTTP %s, ответ: %s",
@@ -4284,17 +5023,48 @@ def submit_answer(
             (resp.text or "")[:500],
         )
         print(f"✗ Сервер отклонил ответ: HTTP {resp.status_code}")
-        return False
+        return False, None
 
     text = (resp.text or "").strip()
+    feedback: dict[str, Any] | None = None
+    if text:
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            feedback = parsed
     logger.info(
         "Ответ отправлен: task_id=%s, HTTP %s", task_id, resp.status_code
     )
-    if text:
-        print(f"✓ Ответ отправлен (HTTP {resp.status_code}): {text[:300]}")
-    else:
-        print(f"✓ Ответ отправлен (HTTP {resp.status_code})")
-    return True
+    if not quiet:
+        if text:
+            print(
+                f"✓ Ответ отправлен (HTTP {resp.status_code}): {text[:300]}"
+            )
+        else:
+            print(f"✓ Ответ отправлен (HTTP {resp.status_code})")
+    return True, feedback
+
+
+def submit_answer(
+    session: requests.Session,
+    auth: UchebnikSession,
+    task_id: Any,
+    attempt_id: Any,
+    payload: dict[str, Any],
+    *,
+    dry_run: bool = False,
+) -> bool:
+    ok, _feedback = submit_answer_with_feedback(
+        session,
+        auth,
+        task_id,
+        attempt_id,
+        payload,
+        dry_run=dry_run,
+    )
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -4597,7 +5367,31 @@ def run_auto(
     subject_hint: str = "",
     task_numbers: set[int] | None = None,
     text_answers: bool = False,
+    preview_mode: str = PREVIEW_MODE,
+    preview_oracle: bool = False,
+    preview_candidates_file: str | None = None,
+    preview_oracle_rounds: int = PREVIEW_ORACLE_MAX_ROUNDS,
+    preview_oracle_max_requests: int = PREVIEW_ORACLE_MAX_REQUESTS,
 ) -> None:
+    if preview_mode not in PREVIEW_MODES:
+        raise CdzError(f"Неизвестный preview-режим: {preview_mode}")
+    if preview_oracle and dry_run:
+        raise CdzError(
+            "--preview-oracle нельзя использовать вместе с --dry-run."
+        )
+    if preview_oracle and not platform:
+        raise CdzError(
+            "--preview-oracle нельзя использовать вместе с --no-platform."
+        )
+    if preview_oracle and preview_oracle_rounds < 1:
+        raise CdzError(
+            "Максимум раундов preview-oracle должен быть >= 1."
+        )
+    if preview_oracle and preview_oracle_max_requests < 1:
+        raise CdzError(
+            "Максимум запросов preview-oracle должен быть >= 1."
+        )
+
     already_answered = {
         str(key): value for key, value in (already_answered or {}).items()
     }
@@ -4701,6 +5495,15 @@ def run_auto(
         raise CdzError("В попытке нет заданий.")
     ensure_task_numbers(task_numbers, len(tasks))
 
+    preview_candidates: dict[str, list[dict[str, Any]]] | None = None
+    if preview_oracle and preview_candidates_file:
+        candidate_tasks = {
+            str(task.get("id")): task for _group, task in tasks
+        }
+        preview_candidates = load_preview_candidates_file(
+            Path(preview_candidates_file).expanduser(), candidate_tasks
+        )
+
     subject = subject_hint or (item.subject if item else "")
     title = title_hint or (item.title if item else "")
 
@@ -4753,6 +5556,11 @@ def run_auto(
                     title=title,
                     fallback_title=str(challenge_info.get("title") or ""),
                     subject_ids=challenge_info.get("subject_ids") or [],
+                    preview_mode=preview_mode,
+                    preview_oracle=preview_oracle,
+                    preview_candidates=preview_candidates,
+                    preview_oracle_rounds=preview_oracle_rounds,
+                    preview_oracle_max_requests=preview_oracle_max_requests,
                 )
                 if platform_answers:
                     known.update(platform_answers)
@@ -5326,6 +6134,28 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
 
 def cmd_auto(args: argparse.Namespace) -> int:
+    if args.preview_oracle and args.dry_run:
+        raise CdzError(
+            "--preview-oracle нельзя использовать вместе с --dry-run."
+        )
+    if args.preview_oracle and args.no_platform:
+        raise CdzError(
+            "--preview-oracle нельзя использовать вместе с --no-platform."
+        )
+    if args.preview_oracle and args.preview_oracle_rounds < 1:
+        raise CdzError(
+            "Максимум раундов preview-oracle должен быть >= 1."
+        )
+    if args.preview_oracle and args.preview_oracle_max_requests < 1:
+        raise CdzError(
+            "Максимум запросов preview-oracle должен быть >= 1."
+        )
+    if args.preview_candidates and not args.preview_oracle:
+        print(
+            "⚠ --preview-candidates используется только с "
+            "--preview-oracle — файл будет проигнорирован."
+        )
+
     cfg = load_config()
     session = make_session(cfg.token)
     task_numbers = parse_task_numbers(args.tasks)
@@ -5444,6 +6274,11 @@ def cmd_auto(args: argparse.Namespace) -> int:
         ),
         task_numbers=task_numbers,
         text_answers=args.text_answers,
+        preview_mode=args.preview_mode,
+        preview_oracle=args.preview_oracle,
+        preview_candidates_file=args.preview_candidates,
+        preview_oracle_rounds=args.preview_oracle_rounds,
+        preview_oracle_max_requests=args.preview_oracle_max_requests,
     )
     return 0
 
@@ -5465,6 +6300,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python cdz.py auto --index 1 --source-attempt 423744210\n"
             "  python cdz.py auto --index 1 --duration 15 --duration-jitter 3\n"
             "  python cdz.py auto --index 1 --dry-run\n"
+            "  python cdz.py auto --index 1 --preview-oracle --preview-mode default\n"
             "  python cdz.py show attempts/attempt_....json\n"
         ),
     )
@@ -5695,6 +6531,52 @@ def build_parser() -> argparse.ArgumentParser:
         dest="no_platform",
         action="store_true",
         help="не искать ответы через preview-режим библиотеки МЭШ",
+    )
+    auto_parser.add_argument(
+        "--preview-mode",
+        choices=PREVIEW_MODES,
+        default=PREVIEW_MODE,
+        help=(
+            "режим preview-страницы: preview_olympiad (по умолчанию) "
+            "или default"
+        ),
+    )
+    auto_parser.add_argument(
+        "--preview-oracle",
+        dest="preview_oracle",
+        action="store_true",
+        help=(
+            "проверять кандидатов ответов в отдельных preview-попытках "
+            "и принимать только подтверждённые сервером"
+        ),
+    )
+    auto_parser.add_argument(
+        "--preview-candidates",
+        metavar="FILE",
+        help=(
+            "JSON с кандидатами ответов по task_id для preview-oracle "
+            "(строки, числа и составные типы)"
+        ),
+    )
+    auto_parser.add_argument(
+        "--preview-rounds",
+        dest="preview_oracle_rounds",
+        type=int,
+        default=PREVIEW_ORACLE_MAX_ROUNDS,
+        help=(
+            "максимум раундов preview-oracle "
+            f"(по умолчанию {PREVIEW_ORACLE_MAX_ROUNDS})"
+        ),
+    )
+    auto_parser.add_argument(
+        "--preview-max-requests",
+        dest="preview_oracle_max_requests",
+        type=int,
+        default=PREVIEW_ORACLE_MAX_REQUESTS,
+        help=(
+            "максимум API-запросов preview-oracle "
+            f"(по умолчанию {PREVIEW_ORACLE_MAX_REQUESTS})"
+        ),
     )
     auto_parser.add_argument(
         "--duration",
